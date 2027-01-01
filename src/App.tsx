@@ -178,7 +178,8 @@ export default function App() {
       setOcrResults({});
       setShowOcrBoxes(false);
       setSelectedId(null);
-      setActiveTool('select');
+      const hasEmbeddedPdf = newPages.some((p) => p.sourceId !== '__blank__' && p.sourceId !== '__image__');
+      setActiveTool(intent === 'edit' && hasEmbeddedPdf ? 'editText' : 'select');
       setZoom(1);
 
       // Jump straight into the user's selected standalone workflow!
@@ -712,6 +713,7 @@ export default function App() {
           handleDeleteAnnotation(selectedId);
         }
       } else if (e.key.toLowerCase() === 'v') setActiveTool('select');
+      else if (e.key.toLowerCase() === 'e') setActiveTool('editText');
       else if (e.key.toLowerCase() === 't') setActiveTool('text');
       else if (e.key.toLowerCase() === 'd') setActiveTool('draw');
       else if (e.key.toLowerCase() === 'h') setActiveTool('highlight');
@@ -831,6 +833,11 @@ export default function App() {
               onOpenNoteInspector={() => {
                 setShowInspector(true);
                 setInspectorTab('notes');
+              }}
+              onDoneEditText={() => setActiveTool('select')}
+              onOpenOcrTab={() => {
+                setShowInspector(true);
+                setInspectorTab('ocr');
               }}
             />
 

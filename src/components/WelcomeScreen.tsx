@@ -133,37 +133,54 @@ export function WelcomeScreen({
             </div>
           </div>
 
-          <div
-            id="welcome-dropzone"
-            className={`dropzone-card ${dragging ? 'dragging' : ''}`}
-            onClick={() => pickFileFor('edit')}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={handleDrop}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') pickFileFor('edit');
-            }}
-          >
-            <div className="dropzone-icon">
-              <Upload size={26} />
+          <div className="hero-drop-stack">
+            <div className="mini-doc-preview" aria-hidden="true">
+              <div className="mini-doc-accent" />
+              <div className="mini-doc-header">
+                <div className="mini-doc-title">Service Agreement 2027|</div>
+                <span className="mini-doc-tag">Approved</span>
+              </div>
+              <div className="mini-doc-line" style={{ width: '92%' }} />
+              <div className="mini-doc-line" style={{ width: '78%' }} />
+              <div className="mini-doc-line" style={{ width: '85%', background: '#fef08a' }} />
+              <div className="mini-doc-line" style={{ width: '64%' }} />
+              <div className="mini-doc-footer">
+                <div>
+                  <div className="mini-doc-sig">A. Sharma</div>
+                  <div className="mini-doc-meta">Signed locally · Page 1 of 3</div>
+                </div>
+                <span className="badge badge-info" style={{ fontSize: 10 }}>OCR Ready</span>
+              </div>
             </div>
-            <div style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 16 }}>
-              Drop PDF or images here
-            </div>
-            <div style={{ color: 'var(--text-secondary)', fontSize: 12.5, maxWidth: 290 }}>
-              Opens straight inside this window in local memory. Drop multiple PDFs to merge
-              them automatically.
-            </div>
-            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-              <span className="badge">.PDF</span>
-              <span className="badge">.PNG</span>
-              <span className="badge">.JPG</span>
-              <span className="badge">.WEBP</span>
+
+            <div
+              id="welcome-dropzone"
+              className={`dropzone-card ${dragging ? 'dragging' : ''}`}
+              style={{ padding: '20px 22px', flexDirection: 'row', textAlign: 'left', gap: 14 }}
+              onClick={() => pickFileFor('edit')}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') pickFileFor('edit');
+              }}
+            >
+              <div className="dropzone-icon" style={{ width: 42, height: 42, borderRadius: 11, flexShrink: 0 }}>
+                <Upload size={20} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 14.5 }}>
+                  Drop PDF or images to edit instantly
+                </div>
+                <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 2 }}>
+                  Opens in local memory — drop multiple PDFs to merge.
+                </div>
+              </div>
             </div>
           </div>
         </section>

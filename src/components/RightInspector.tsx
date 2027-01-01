@@ -208,8 +208,52 @@ export function RightInspector({
 
                 {selectedItem.type === 'text' && (
                   <div className="prop-section">
+                    {selectedItem.coverRect && (
+                      <div
+                        style={{
+                          padding: '9px 10px',
+                          background: 'var(--accent-soft)',
+                          border: '1px solid var(--accent-border)',
+                          borderRadius: 'var(--radius-sm)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div className="prop-row">
+                          <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                            Edited PDF Text
+                          </span>
+                          <button
+                            id="btn-restore-original-text"
+                            className="btn btn-sm"
+                            style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                            onClick={() => onDeleteItem(selectedItem.id)}
+                          >
+                            Restore Original
+                          </button>
+                        </div>
+                        {selectedItem.originalText && (
+                          <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                            Original: <em>“{selectedItem.originalText.slice(0, 80)}”</em>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div className="field-group">
-                      <label>Text Content</label>
+                      <div className="prop-row">
+                        <label>Text Content</label>
+                        {selectedItem.coverRect && (
+                          <button
+                            className="btn btn-sm btn-ghost"
+                            style={{ height: 20, padding: '0 6px', fontSize: 11, color: 'var(--danger)' }}
+                            onClick={() => onUpdateItem(selectedItem.id, { text: '' }, true)}
+                            title="Erase text while keeping background covered"
+                          >
+                            Erase Text
+                          </button>
+                        )}
+                      </div>
                       <textarea
                         className="textarea"
                         value={selectedItem.text}
@@ -480,7 +524,28 @@ export function RightInspector({
             ) : (
               <>
                 <div className="prop-section">
-                  <span className="prop-label">Active Tool: {activeTool}</span>
+                  <span className="prop-label">
+                    Active Tool:{' '}
+                    {{
+                      select: 'Select',
+                      editText: 'Edit Text',
+                      text: 'Add Text',
+                      draw: 'Draw',
+                      highlight: 'Highlight',
+                      rect: 'Rectangle',
+                      ellipse: 'Ellipse',
+                      line: 'Line',
+                      arrow: 'Arrow',
+                      whiteout: 'Whiteout',
+                      redact: 'Redact',
+                      stamp: 'Stamp',
+                      note: 'Sticky Note',
+                      formText: 'Fillable Field',
+                      formCheck: 'Checkbox',
+                      image: 'Image',
+                      sign: 'Sign',
+                    }[activeTool] || activeTool}
+                  </span>
                   <div className="field-group">
                     <label>Color</label>
                     <div className="swatch-row">

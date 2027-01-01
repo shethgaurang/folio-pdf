@@ -28,6 +28,7 @@ import {
   Square,
   Stamp,
   Sun,
+  TextCursor,
   TextCursorInput,
   Type,
   Undo2,
@@ -69,18 +70,19 @@ interface TopToolbarProps {
 
 const TOOL_BUTTONS: {
   group: string;
-  items: { id: ToolType; label: string; title: string; icon: typeof MousePointer2 }[];
+  items: { id: ToolType; label: string; title: string; icon: typeof MousePointer2; featured?: boolean }[];
 }[] = [
   {
     group: 'cursor',
     items: [
       { id: 'select', label: 'Select', title: 'Select / Move / Resize (V)', icon: MousePointer2 },
+      { id: 'editText', label: 'Edit Text', title: 'Click existing PDF text to edit in place (E)', icon: TextCursor, featured: true },
     ],
   },
   {
     group: 'write',
     items: [
-      { id: 'text', label: 'Text', title: 'Add Text (T)', icon: Type },
+      { id: 'text', label: 'Add Text', title: 'Add new text box (T)', icon: Type },
       { id: 'draw', label: 'Draw', title: 'Freehand Ink Pen (D)', icon: PenLine },
       { id: 'highlight', label: 'Highlight', title: 'Highlighter (H)', icon: Highlighter },
     ],
@@ -283,7 +285,7 @@ export function TopToolbar({
                   <button
                     key={tool.id}
                     id={`tool-${tool.id}`}
-                    className={`tool-btn ${activeTool === tool.id ? 'active' : ''}`}
+                    className={`tool-btn ${activeTool === tool.id ? 'active' : ''} ${tool.featured ? 'featured' : ''}`}
                     onClick={() => onSelectTool(tool.id)}
                     title={tool.title}
                   >

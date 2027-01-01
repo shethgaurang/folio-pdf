@@ -1,5 +1,6 @@
 export type ToolType =
   | 'select'
+  | 'editText'
   | 'text'
   | 'draw'
   | 'highlight'
@@ -15,6 +16,21 @@ export type ToolType =
   | 'formCheck'
   | 'image'
   | 'sign';
+
+export interface EditableTextBlock {
+  id: string;
+  text: string;
+  x: number; // 0..1 normalized to displayed (rotated) page
+  y: number;
+  w: number;
+  h: number;
+  fontSize: number; // PDF points
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  color: string;
+  bgColor: string;
+}
 
 export type FontFamilyKey = 'Helvetica' | 'TimesRoman' | 'Courier';
 
@@ -57,6 +73,16 @@ export interface TextAnnotation extends BaseAnnotation {
   color: string;
   backgroundColor?: string;
   align: 'left' | 'center' | 'right';
+  // Present when editing/replacing existing embedded PDF text
+  sourceBlockId?: string;
+  originalText?: string;
+  coverRect?: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    bgColor: string;
+  };
 }
 
 export interface DrawAnnotation extends BaseAnnotation {

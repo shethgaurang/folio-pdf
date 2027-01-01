@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, ScanText, Type } from 'lucide-react';
 import type {
   AnnotationItem,
   DrawAnnotation,
+  EditableTextBlock,
   FontFamilyKey,
   NormalizedPoint,
   OcrPageResult,
@@ -11,7 +12,11 @@ import type {
   ToolType,
 } from '../types/pdf';
 import { clamp, getDisplayDimensions, uid } from '../utils/helpers';
-import { renderPageToCanvas } from '../utils/pdfEngine';
+import {
+  extractEditableTextBlocks,
+  renderPageToCanvas,
+  sampleCanvasTextColors,
+} from '../utils/pdfEngine';
 
 export interface ActiveToolStyle {
   color: string;
@@ -41,6 +46,8 @@ interface PdfCanvasStageProps {
   onUpdateAnnotation: (id: string, patch: Partial<AnnotationItem>, commitHistory?: boolean) => void;
   onSelectPageIndex: (index: number) => void;
   onOpenNoteInspector: () => void;
+  onDoneEditText: () => void;
+  onOpenOcrTab: () => void;
 }
 
 type DragState =
@@ -102,6 +109,8 @@ export function PdfCanvasStage({
   onUpdateAnnotation,
   onSelectPageIndex,
   onOpenNoteInspector,
+  onDoneEditText,
+  onOpenOcrTab,
 }: PdfCanvasStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -112,10 +121,84 @@ export function PdfCanvasStage({
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [jumpVal, setJumpVal] = useState(String(currentPageIndex + 1));
+  const [editableBlocks, setEditableBlocks] = useState<EditableTextBlock[]>([]);
+  const [loadingBlocks, setLoadingBlocks] = useState(false);
 
   useEffect(() => {
     setJumpVal(String(currentPageIndex + 1));
   }, [currentPageIndex]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingBlocks(true);
+    extractEditableTextBlocks(currentPage, sources)
+      .then((blocks) => {
+        if (!cancelled) setEditableBlocks(blocks);
+      })
+      .catch(() => {
+        if (!cancelled) setEditableBlocks([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingBlocks(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentPage.id,
+    currentPage.sourceId,
+    currentPage.sourcePageIndex,
+    currentPage.userRotation,
+    currentPage.baseRotation,
+    sources,
+  ]);
+
+  const handleEditExistingBlock = (block: EditableTextBlock) => {
+    // If already replaced, re-open that annotation directly
+    const existing = currentPage.annotations.find(
+      (a) => a.type === 'text' && a.sourceBlockId === block.id
+    );
+    if (existing) {
+      onSelectAnnotation(existing.id);
+      setEditingTextId(existing.id);
+      return;
+    }
+
+    const sampled = canvasRef.current
+      ? sampleCanvasTextColors(canvasRef.current, block.x, block.y, block.w, block.h)
+      : { bgColor: '#ffffff', fgColor: '#1a1917' };
+
+    const id = uid('txte');
+    const padRight = Math.min(0.14, Math.max(0.06, 0.96 - (block.x + block.w)));
+    onAddAnnotation({
+      id,
+      type: 'text',
+      x: block.x,
+      y: block.y,
+      w: Math.min(0.98 - block.x, block.w + padRight),
+      h: Math.min(0.98 - block.y, Math.max(block.h * 1.18, 0.032)),
+      opacity: 1,
+      zIndex: currentPage.annotations.reduce((m, a) => Math.max(m, a.zIndex), 0) + 1,
+      text: block.text,
+      fontSize: block.fontSize,
+      fontFamily: block.fontFamily,
+      bold: block.bold,
+      italic: block.italic,
+      color: sampled.fgColor,
+      align: 'left',
+      sourceBlockId: block.id,
+      originalText: block.text,
+      coverRect: {
+        x: block.x,
+        y: block.y,
+        w: block.w,
+        h: block.h,
+        bgColor: sampled.bgColor,
+      },
+    });
+    onSelectAnnotation(id);
+    setEditingTextId(id);
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -165,7 +248,7 @@ export function PdfCanvasStage({
   const handleOverlayPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     // Clicking bare canvas
-    if (activeTool === 'select') {
+    if (activeTool === 'select' || activeTool === 'editText') {
       onSelectAnnotation(null);
       setEditingTextId(null);
       return;
@@ -484,7 +567,7 @@ export function PdfCanvasStage({
   const overlayCursorClass =
     activeTool === 'text'
       ? 'tool-text'
-      : activeTool === 'select'
+      : activeTool === 'select' || activeTool === 'editText'
       ? ''
       : 'tool-crosshair';
 
@@ -510,12 +593,94 @@ export function PdfCanvasStage({
 
   return (
     <div className="canvas-stage" id="canvas-stage">
+      {/* Smart Context Banner for Edit Text Mode */}
+      {activeTool === 'editText' && (
+        <div className="edit-text-banner" id="edit-text-banner">
+          <div className="edit-text-banner-info">
+            <Type size={14} color="var(--accent)" />
+            {loadingBlocks ? (
+              <span>Scanning page for editable text…</span>
+            ) : editableBlocks.length > 0 ? (
+              <span>
+                <strong>Edit Text Mode</strong> — Click any highlighted line to edit in place
+                <span className="edit-text-count">{editableBlocks.length} lines</span>
+              </span>
+            ) : (
+              <span>
+                <strong>No embedded text found</strong> — this page appears to be a scan or blank page.
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            {!loadingBlocks && editableBlocks.length === 0 && currentPage.sourceId !== '__blank__' && (
+              <button className="btn btn-sm btn-primary" onClick={onOpenOcrTab}>
+                <ScanText size={13} /> Run OCR
+              </button>
+            )}
+            <button id="btn-done-edit-text" className="btn btn-sm" onClick={onDoneEditText}>
+              <Check size={13} /> Done
+            </button>
+          </div>
+        </div>
+      )}
+
       <div
         className="page-frame"
         id="active-page-frame"
         style={{ width: dims.w, height: dims.h }}
       >
         <canvas ref={canvasRef} className="pdf-layer" />
+
+        {/* Seamless Background Cover Patches for Replaced PDF Text */}
+        <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 3 }}>
+          {currentPage.annotations.map((item) => {
+            if (item.type !== 'text' || !item.coverRect) return null;
+            const cr = item.coverRect;
+            return (
+              <div
+                key={`cover_${item.id}`}
+                style={{
+                  position: 'absolute',
+                  left: `calc(${cr.x * 100}% - 2px)`,
+                  top: `calc(${cr.y * 100}% - 2px)`,
+                  width: `calc(${cr.w * 100}% + 4px)`,
+                  height: `calc(${cr.h * 100}% + 4px)`,
+                  background: cr.bgColor || '#ffffff',
+                }}
+              />
+            );
+          })}
+        </div>
+
+        {/* Interactive Existing PDF Text Line Overlays (Edit Text Mode) */}
+        {activeTool === 'editText' && editableBlocks.length > 0 && (
+          <div className="editable-text-layer" id="editable-text-layer">
+            {editableBlocks.map((blk) => {
+              const isReplaced = currentPage.annotations.some(
+                (a) => a.type === 'text' && a.sourceBlockId === blk.id
+              );
+              if (isReplaced) return null;
+              return (
+                <button
+                  key={blk.id}
+                  type="button"
+                  className="editable-text-box"
+                  title={`Click to edit: "${blk.text.slice(0, 60)}"`}
+                  style={{
+                    left: `${blk.x * 100}%`,
+                    top: `${blk.y * 100}%`,
+                    width: `${blk.w * 100}%`,
+                    height: `${blk.h * 100}%`,
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleEditExistingBlock(blk);
+                  }}
+                />
+              );
+            })}
+          </div>
+        )}
 
         {/* OCR Word Bounding Box Overlay */}
         {showOcrBoxes && ocrResult && ocrResult.words.length > 0 && (
@@ -619,6 +784,17 @@ export function PdfCanvasStage({
           onPointerDown={handleOverlayPointerDown}
           onPointerMove={handleOverlayPointerMove}
           onPointerUp={handleOverlayPointerUp}
+          onDoubleClick={(e) => {
+            if (activeTool !== 'select' && activeTool !== 'editText') return;
+            const pt = toNorm(e.clientX, e.clientY);
+            const hit = editableBlocks.find(
+              (b) => pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h
+            );
+            if (hit) {
+              e.stopPropagation();
+              handleEditExistingBlock(hit);
+            }
+          }}
         >
           {/* Live shape preview box */}
           {drag?.kind === 'shape' &&
@@ -680,10 +856,11 @@ export function PdfCanvasStage({
 
               if (item.type === 'text') {
                 const isEditing = editingTextId === item.id;
+                const isReplacement = Boolean(item.coverRect);
                 return (
                   <div
                     key={item.id}
-                    className={`annot-item ${isSelected ? 'selected' : ''}`}
+                    className={`annot-item ${isSelected ? 'selected' : ''} ${isReplacement ? 'is-text-edit' : ''}`}
                     style={{
                       ...styleBase,
                       background: item.backgroundColor || 'transparent',
@@ -694,9 +871,17 @@ export function PdfCanvasStage({
                       fontStyle: item.italic ? 'italic' : 'normal',
                       color: item.color,
                       textAlign: item.align,
+                      cursor: isEditing ? 'text' : activeTool === 'editText' ? 'text' : activeTool === 'select' ? 'move' : 'inherit',
                     }}
                     onPointerDown={(e) => {
-                      if (!isEditing) startMove(e, item);
+                      if (isEditing) return;
+                      if (activeTool === 'editText') {
+                        e.stopPropagation();
+                        onSelectAnnotation(item.id);
+                        setEditingTextId(item.id);
+                        return;
+                      }
+                      startMove(e, item);
                     }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
@@ -709,6 +894,9 @@ export function PdfCanvasStage({
                         autoFocus
                         className="annot-inline-textarea"
                         value={item.text}
+                        onFocus={(e) => {
+                          if (isReplacement) e.currentTarget.select();
+                        }}
                         style={{
                           fontFamily: 'inherit',
                           fontSize: 'inherit',
@@ -716,24 +904,35 @@ export function PdfCanvasStage({
                           fontStyle: 'inherit',
                           color: 'inherit',
                           textAlign: item.align,
+                          padding: isReplacement ? `0 ${1.5 * zoom}px` : `${2 * zoom}px ${4 * zoom}px`,
+                          lineHeight: isReplacement ? 1.18 : 1.28,
+                          background: isReplacement ? item.coverRect?.bgColor || '#ffffff' : 'transparent',
+                          boxShadow: isReplacement ? '0 0 0 1.5px var(--accent)' : undefined,
+                          borderRadius: 2,
                         }}
                         onChange={(e) => onUpdateAnnotation(item.id, { text: e.target.value }, false)}
                         onBlur={() => setEditingTextId(null)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            setEditingTextId(null);
+                          }
+                        }}
                         onPointerDown={(e) => e.stopPropagation()}
                       />
                     ) : (
                       <div
                         style={{
-                          padding: `${2 * zoom}px ${4 * zoom}px`,
+                          padding: isReplacement ? `0 ${1.5 * zoom}px` : `${2 * zoom}px ${4 * zoom}px`,
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
-                          lineHeight: 1.28,
+                          lineHeight: isReplacement ? 1.18 : 1.28,
                           width: '100%',
                           height: '100%',
                           overflow: 'hidden',
                         }}
                       >
-                        {item.text || 'Double-click to edit'}
+                        {item.text || (isReplacement ? '' : 'Double-click to edit')}
                       </div>
                     )}
                     {renderHandles()}
