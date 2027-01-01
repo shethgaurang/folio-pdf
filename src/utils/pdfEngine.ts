@@ -340,7 +340,7 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-function mapPdfFontStyle(rawFontName: string): { family: FontFamilyKey; bold: boolean; italic: boolean } {
+export function mapPdfFontStyle(rawFontName: string): { family: FontFamilyKey; bold: boolean; italic: boolean } {
   const n = (rawFontName || '').toLowerCase();
   const bold = /bold|black|heavy|semibold|demi|medi|-b\b|_b\b|\+b\b|bd\b/.test(n);
   const italic = /italic|oblique|slant|-i\b|_i\b|it\b/.test(n);

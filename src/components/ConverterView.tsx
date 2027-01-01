@@ -153,14 +153,14 @@ export function ConverterView({
         const { pdfPagesToRealDocxBlob } = await import('../utils/converterEngine');
         const blob = await pdfPagesToRealDocxBlob(stem, pages, sources, ocrResults);
         downloadBlob(blob, `${stem}.docx`);
-        onSuccess(`Exported Editable Word (.docx) with embedded logos, images & tables.`);
+        onSuccess(`Exported universal Editable + Exact Format Word (.docx).`);
         return;
       }
       if (target === 'doc-exact') {
         const { pdfPagesToExactLayoutDocxBlob } = await import('../utils/converterEngine');
         const blob = await pdfPagesToExactLayoutDocxBlob(stem, pages, sources, ocrResults);
-        downloadBlob(blob, `${stem}_exact_layout.docx`);
-        onSuccess(`Exported Exact Visual Layout Word (.docx) preserving all logos, colors & formatting.`);
+        downloadBlob(blob, `${stem}_exact_visual.docx`);
+        onSuccess(`Exported 2.5× Exact Visual Image Word (.docx).`);
         return;
       }
       const extracted = await extractAllPagesText(pages, sources, ocrResults);
@@ -282,8 +282,8 @@ export function ConverterView({
                   <div className="action-card-icon"><FileText size={18} /></div>
                   <span className="badge badge-info">Editable</span>
                 </div>
-                <h3>Word (.docx) — Editable + Logos</h3>
-                <p>Rebuilds exact PDF page size, outer borders, fixed-width tables, merged cells, shading, mixed bold/regular fonts, colors &amp; deduplicated logos.</p>
+                <h3>Word (.docx) — Editable + Exact Format</h3>
+                <p>Universal engine for <strong>any PDF format</strong>: keeps exact logos, boxes, tables, shading &amp; layout in place at 2× quality with real editable Word text at exact coordinates.</p>
                 <span className="card-cta"><Download size={13} /> Download Editable .docx</span>
               </button>
 
@@ -294,11 +294,11 @@ export function ConverterView({
               >
                 <div className="prop-row" style={{ width: '100%' }}>
                   <div className="action-card-icon"><FileImage size={18} /></div>
-                  <span className="badge badge-success">Exact Format</span>
+                  <span className="badge badge-success">Visual Image</span>
                 </div>
-                <h3>Word (.docx) — Exact Visual Layout</h3>
-                <p>2.5× print-grade pixel-for-pixel replica preserving 100% of vector curves, logos, colored banners, borders, stamps &amp; exact spacing inside Word.</p>
-                <span className="card-cta"><Download size={13} /> Download Exact .docx</span>
+                <h3>Word (.docx) — Exact Visual Image</h3>
+                <p>2.5× print-grade pixel-for-pixel visual replica inside Word (non-editable image pages — ideal for archival printing or complex vector art).</p>
+                <span className="card-cta"><Download size={13} /> Download Visual .docx</span>
               </button>
             </div>
           </div>
@@ -336,7 +336,7 @@ export function ConverterView({
           <div className="info-note">
             <Info size={15} />
             <span>
-              *All conversions run 100% locally in your browser. Editable `.docx` reconstructs native text, logos &amp; fixed-width tables (for complex vector graphics or guaranteed 100% identical appearance, use <strong>Exact Visual Layout</strong>). PowerPoint (`.pptx`) slide export requires an external server engine.
+              *All conversions run 100% locally in your browser. <strong>Editable + Exact Format</strong> uses fixed-coordinate Word frames over a crisp 2× text-free graphics layer so any PDF (PO, invoice, form, resume, report) keeps its exact format. Scanned PDFs with no embedded text stay visual images unless OCR is run first. PowerPoint (`.pptx`) slide export requires an external server engine.
             </span>
           </div>
         </div>
