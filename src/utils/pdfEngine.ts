@@ -347,9 +347,9 @@ function mapPdfFontStyle(rawFontName: string): { family: FontFamilyKey; bold: bo
   let family: FontFamilyKey = 'Helvetica';
   if (/courier|mono|consolas|menlo|fixed|code|typewriter/.test(n)) {
     family = 'Courier';
-  } else if (/sans-serif|helvetica|arial|inter|roboto|calibri|verdana|tahoma|liberation\s*sans/.test(n)) {
+  } else if (/sans-serif|helvetica|arial|inter|roboto|calibri|verdana|tahoma|liberation\s*sans|segoe|noto\s*sans|open\s*sans|dejavu\s*sans/.test(n)) {
     family = 'Helvetica';
-  } else if (/times|serif|georgia|garamond|palatino|cambria|minion|book/.test(n)) {
+  } else if (/times|georgia|garamond|palatino|cambria|minion|baskerville|century|didot|bookman|book\s*antiqua|(?:liberation|dejavu|noto|source|pt|droid)\s*serif/.test(n)) {
     family = 'TimesRoman';
   }
   return { family, bold, italic };
@@ -1026,14 +1026,14 @@ export async function extractPdfPageGridAndSpans(
     if (isNearWhiteHex6(color)) return;
     const dx = Math.abs(x1 - x0);
     const dy = Math.abs(y1 - y0);
-    if (dy <= 1.8 && dx >= 18) {
+    if (dy <= 2.2 && dx >= 10) {
       const a = Math.min(x0, x1) / dispW;
       const b = Math.max(x0, x1) / dispW;
       const py = ((y0 + y1) / 2) / dispH;
       if (py >= 0 && py <= 1) {
         hLines.push({ pos: py, start: Math.max(0, a), end: Math.min(1, b), color, thickness });
       }
-    } else if (dx <= 1.8 && dy >= 12) {
+    } else if (dx <= 2.2 && dy >= 8) {
       const a = Math.min(y0, y1) / dispH;
       const b = Math.max(y0, y1) / dispH;
       const px = ((x0 + x1) / 2) / dispW;
@@ -1207,9 +1207,9 @@ export async function extractPdfPageGridAndSpans(
 
             if (isFilled && !isNearWhiteHex6(fillColor)) {
               // Thin filled rectangles are how Crystal/SSRS/wkhtmltopdf/iText draw crisp table borders!
-              if (rh <= 2.6 && rw >= 18) {
+              if (rh <= 2.6 && rw >= 10) {
                 pushSegment(minX, (minY + maxY) / 2, maxX, (minY + maxY) / 2, fillColor, Math.max(0.5, rh));
-              } else if (rw <= 2.6 && rh >= 12) {
+              } else if (rw <= 2.6 && rh >= 8) {
                 pushSegment((minX + maxX) / 2, minY, (minX + maxX) / 2, maxY, fillColor, Math.max(0.5, rw));
               } else if (rw >= 12 && rh >= 8 && !(rw > dispW * 0.9 && rh > dispH * 0.88)) {
                 fillRects.push({
@@ -1229,9 +1229,65 @@ export async function extractPdfPageGridAndSpans(
     // Continue with spans even if operator list fails
   }
 
-  // Extract tight unmerged text spans (splitting on column gaps AND style changes like Bold vs Regular!)
+  // Merge collinear touching/overlapping cell-by-cell segments into continuous full-width/full-height grid lines
+  // (Critical for Crystal/SSRS/HTML-to-PDF tables where each cell draws its own short 12–16% border segment!)
+  const mergeCollinearLines = (lines: PdfGridLine[]): PdfGridLine[] => {
+    if (lines.length <= 1) return lines;
+    const sorted = [...lines].sort((a, b) => a.pos - b.pos || a.start - b.start);
+    const groups: PdfGridLine[][] = [];
+    for (const ln of sorted) {
+      const lastGrp = groups[groups.length - 1];
+      if (lastGrp && Math.abs(ln.pos - lastGrp[0].pos) <= 0.004) {
+        lastGrp.push(ln);
+      } else {
+        groups.push([ln]);
+      }
+    }
+    const mergedOut: PdfGridLine[] = [];
+    for (const grp of groups) {
+      grp.sort((a, b) => a.start - b.start);
+      const avgPos = grp.reduce((s, g) => s + g.pos, 0) / grp.length;
+      let cur = { ...grp[0], pos: avgPos };
+      for (let k = 1; k < grp.length; k += 1) {
+        const nx = grp[k];
+        if (nx.start <= cur.end + 0.008) {
+          cur.end = Math.max(cur.end, nx.end);
+          cur.thickness = Math.max(cur.thickness || 0.75, nx.thickness || 0.75);
+        } else {
+          mergedOut.push(cur);
+          cur = { ...nx, pos: avgPos };
+        }
+      }
+      mergedOut.push(cur);
+    }
+    return mergedOut;
+  };
+
+  const mergedHLines = mergeCollinearLines(hLines);
+  const mergedVLines = mergeCollinearLines(vLines);
+
+  // Render a lightweight 1x canvas BEFORE getTextContent so ALL pdfPage.commonObjs font objects
+  // are loaded in memory (exposing real .bold/.black/.italic flags) AND ready for ink color sampling!
+  let colorCanvas: HTMLCanvasElement | null = null;
+  if (typeof document !== 'undefined') {
+    try {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(dispW));
+      c.height = Math.max(1, Math.round(dispH));
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        await pdfPage.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
+        colorCanvas = c;
+      }
+    } catch {
+      colorCanvas = null;
+    }
+  }
+
+  // Extract tight unmerged text spans (splitting on column gaps, vertical lines AND Bold vs Regular!)
   const content = await pdfPage.getTextContent();
-  const styles = (content.styles || {}) as Record<string, { fontFamily?: string }>;
   interface RawAtom {
     str: string;
     x: number;
@@ -1254,7 +1310,6 @@ export async function extractPdfPageGridAndSpans(
     const baselineY = tx[5];
     const x = tx[4];
     const y = baselineY - fontSize * 0.86;
-    const styleObj = styles[item.fontName];
     let realFontName = '';
     let objBold = false;
     let objItalic = false;
@@ -1270,7 +1325,7 @@ export async function extractPdfPageGridAndSpans(
     } catch {
       // Ignore
     }
-    const st = mapPdfFontStyle(`${realFontName} ${item.fontName || ''} ${styleObj?.fontFamily || ''}`);
+    const st = mapPdfFontStyle(`${realFontName} ${item.fontName || ''}`);
     atoms.push({
       str: item.str,
       x,
@@ -1291,7 +1346,7 @@ export async function extractPdfPageGridAndSpans(
     return a.x - b.x;
   });
 
-  // Merge ONLY true word/intra-phrase fragments sharing the SAME style (never merge Bold + Regular!)
+  // Merge ONLY true word/intra-phrase fragments sharing the SAME style (never merge across ANY border line!)
   const merged: RawAtom[][] = [];
   for (const a of atoms) {
     const cur = merged[merged.length - 1];
@@ -1307,40 +1362,33 @@ export async function extractPdfPageGridAndSpans(
       a.bold === last.bold &&
       a.italic === last.italic &&
       a.family === last.family;
-    // Never merge across a vertical grid border line!
+    // Generous border-crossing guard: ANY vertical line between last's left edge+2 and a's right edge-2 splits cells!
     const crossesVLine =
       sameLine &&
-      vLines.some(
+      mergedVLines.some(
         (vl) =>
-          vl.pos * dispW > last.x + last.w - 2 &&
-          vl.pos * dispW < a.x + 2 &&
-          vl.start * dispH <= a.baselineY + 2 &&
-          vl.end * dispH >= a.baselineY - a.fontSize
+          vl.pos * dispW >= last.x + 2 &&
+          vl.pos * dispW <= a.x + a.w - 2 &&
+          vl.start * dispH <= a.baselineY + 4 &&
+          vl.end * dispH >= a.baselineY - a.fontSize - 2
       );
+    // Extra guard: never glue two adjacent numeric columns (e.g. "66,100.00" + "1,32,200.00") separated by space!
+    const twoNumbers =
+      /^[\d,.\-()₹$]+$/.test(last.str.trim()) &&
+      /^[\d,.\-()₹$]+$/.test(a.str.trim()) &&
+      gap >= a.fontSize * 0.3;
 
-    if (sameLine && sameStyle && !crossesVLine && gap >= -a.fontSize * 0.45 && gap <= a.fontSize * 0.65) {
+    if (
+      sameLine &&
+      sameStyle &&
+      !crossesVLine &&
+      !twoNumbers &&
+      gap >= -a.fontSize * 0.45 &&
+      gap <= a.fontSize * 0.55
+    ) {
       cur.push(a);
     } else {
       merged.push([a]);
-    }
-  }
-
-  // Render a lightweight 1x canvas to sample exact real PDF ink colors for every span (RGB, CMYK, Spot, etc.)
-  let colorCanvas: HTMLCanvasElement | null = null;
-  if (typeof document !== 'undefined') {
-    try {
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(dispW));
-      c.height = Math.max(1, Math.round(dispH));
-      const ctx = c.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, c.width, c.height);
-        await pdfPage.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
-        colorCanvas = c;
-      }
-    } catch {
-      colorCanvas = null;
     }
   }
 
@@ -1387,7 +1435,7 @@ export async function extractPdfPageGridAndSpans(
     };
   });
 
-  return { hLines, vLines, fillRects, outerFrame, spans };
+  return { hLines: mergedHLines, vLines: mergedVLines, fillRects, outerFrame, spans };
 }
 
 /**

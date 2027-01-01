@@ -600,7 +600,14 @@ export async function pdfPagesToRealDocxBlob(
             const hasOuter =
               nCross.some((v) => Math.abs(v.pos - tableLeft) <= 0.015) &&
               nCross.some((v) => Math.abs(v.pos - tableRight) <= 0.015);
-            if (hasOuter && nCross.length >= 2 && ny1 - ny0 < 0.24) {
+            const isFooterSubRow =
+              !hasOuter &&
+              nCross.length >= 2 &&
+              ny1 - ny0 < 0.08 &&
+              (nCross.some((v) => Math.abs(v.pos - tableRight) <= 0.015) ||
+                nCross.some((v) => Math.abs(v.pos - tableLeft) <= 0.015)) &&
+              nCross.every((v) => xs.some((ox) => Math.abs(ox - v.pos) <= 0.015));
+            if ((hasOuter && nCross.length >= 2 && ny1 - ny0 < 0.24) || isFooterSubRow) {
               rowBounds.push(ny1);
               allXPositions.push(...nCross.map((v) => v.pos));
               j += 1;
@@ -707,7 +714,32 @@ export async function pdfPagesToRealDocxBlob(
       );
 
       const tblRows: InstanceType<typeof TableRow>[] = [];
-      for (let r = 0; r < rowBounds.length - 1; r += 1) {
+      // Assign EVERY span in gt.spanIds to EXACTLY ONE (row, col) cell using strict non-overlapping intervals!
+      // Eliminates any chance of a number/label near a column border duplicating into two cells.
+      const numRows = rowBounds.length - 1;
+      const cellBuckets: (typeof spans[number])[][] = Array.from({ length: numRows * numCols }, () => []);
+      for (const id of spanIds) {
+        const sp = spans[id];
+        const scx = sp.x + sp.w / 2;
+        const scy = sp.y + sp.h / 2;
+        let rIdx = numRows - 1;
+        for (let rr = 0; rr < numRows; rr += 1) {
+          if (scy < rowBounds[rr + 1] || rr === numRows - 1) {
+            rIdx = rr;
+            break;
+          }
+        }
+        let cIdx = numCols - 1;
+        for (let cc = 0; cc < numCols; cc += 1) {
+          if (scx < colBounds[cc + 1] || cc === numCols - 1) {
+            cIdx = cc;
+            break;
+          }
+        }
+        cellBuckets[rIdx * numCols + cIdx].push(sp);
+      }
+
+      for (let r = 0; r < numRows; r += 1) {
         const ry0 = rowBounds[r];
         const ry1 = rowBounds[r + 1];
         const rowH = Math.max(180, Math.round((ry1 - ry0) * disp.height * 20));
@@ -725,14 +757,11 @@ export async function pdfPagesToRealDocxBlob(
           const cx1 = colBounds[cEnd];
           const cellDxa = colWidthsDxa.slice(c, cEnd).reduce((s, v) => s + v, 0);
 
-          const cellSpans = Array.from(spanIds)
-            .map((id) => spans[id])
-            .filter((sp) => {
-              const scx = sp.x + sp.w / 2;
-              const scy = sp.y + sp.h / 2;
-              return scx >= cx0 - 0.006 && scx <= cx1 + 0.006 && scy >= ry0 - 0.004 && scy <= ry1 + 0.004;
-            })
-            .sort((a, b) => (Math.abs(a.baselineY - b.baselineY) > 0.008 ? a.baselineY - b.baselineY : a.x - b.x));
+          const cellSpans: (typeof spans[number])[] = [];
+          for (let cc = c; cc < cEnd; cc += 1) {
+            cellSpans.push(...cellBuckets[r * numCols + cc]);
+          }
+          cellSpans.sort((a, b) => (Math.abs(a.baselineY - b.baselineY) > 0.008 ? a.baselineY - b.baselineY : a.x - b.x));
 
           const cellLines: (typeof cellSpans)[] = [];
           for (const sp of cellSpans) {
@@ -834,8 +863,8 @@ export async function pdfPagesToRealDocxBlob(
       const sideImg = images.find(
         (im) =>
           !usedImgIds.has(im.id) &&
-          im.y < item.bottom + 0.03 &&
-          im.y + im.h > item.y - 0.03 &&
+          im.y < item.bottom + 0.02 &&
+          im.y + im.h > item.y + 0.002 &&
           im.w < 0.45
       );
 
@@ -849,7 +878,20 @@ export async function pdfPagesToRealDocxBlob(
         let maxRowBottom = sideImg.y + sideImg.h;
         while (fi < flow.length && flow[fi].kind === 'row') {
           const rItem = flow[fi] as Extract<FlowItem, { kind: 'row' }>;
-          if (overlappingRows.length === 0 || rItem.y <= sideImg.y + sideImg.h + 0.035) {
+          const rowMidY = (rItem.y + rItem.bottom) / 2;
+          // Never absorb a multi-column metadata row (e.g. "Department Name :- ...  Capex Number :- ...")
+          // or any row whose center sits BELOW the bottom edge of the logo!
+          let hasWideGap = false;
+          for (let s = 1; s < rItem.spans.length; s += 1) {
+            if (rItem.spans[s].x - (rItem.spans[s - 1].x + rItem.spans[s - 1].w) >= 0.08) {
+              hasWideGap = true;
+              break;
+            }
+          }
+          if (
+            overlappingRows.length === 0 ||
+            (!hasWideGap && rowMidY <= sideImg.y + sideImg.h + 0.002)
+          ) {
             overlappingRows.push(rItem.spans);
             maxRowBottom = Math.max(maxRowBottom, rItem.bottom);
             fi += 1;
@@ -1033,6 +1075,16 @@ export async function pdfPagesToRealDocxBlob(
   const doc = new Document({
     title,
     creator: 'Ultimate PDF Studio',
+    styles: {
+      default: {
+        document: {
+          run: {
+            font: 'Arial',
+            size: 18,
+          },
+        },
+      },
+    },
     sections:
       sections.length > 0
         ? sections
