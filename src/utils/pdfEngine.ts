@@ -707,14 +707,25 @@ export async function extractPdfPageImages(
   sources: Map<string, Uint8Array>
 ): Promise<ExtractedPdfImage[]> {
   const results: ExtractedPdfImage[] = [];
+  const byteFingerprint = (arr: Uint8Array): string => {
+    let h = 2166136261 >>> 0;
+    const step = Math.max(1, Math.floor(arr.length / 256));
+    for (let k = 0; k < arr.length; k += step) {
+      h ^= arr[k];
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return `${arr.length}_${h.toString(16)}`;
+  };
+  const metaById = new Map<string, { fp: string; objName: string }>();
 
   // 1. Also include any images/signatures added inside the PDF Editor
   for (const annot of page.annotations) {
     if ((annot.type === 'image' || annot.type === 'signature') && annot.dataUrl) {
       try {
+        const pngBytes = dataUrlToBytes(annot.dataUrl);
         results.push({
           id: annot.id,
-          pngBytes: dataUrlToBytes(annot.dataUrl),
+          pngBytes,
           x: annot.x,
           y: annot.y,
           w: annot.w,
@@ -722,6 +733,7 @@ export async function extractPdfPageImages(
           pixelW: Math.max(120, Math.round(annot.w * 600)),
           pixelH: Math.max(60, Math.round(annot.h * 800)),
         });
+        metaById.set(annot.id, { fp: byteFingerprint(pngBytes), objName: `annot_${annot.id}` });
       } catch {
         // Skip invalid annotation image
       }
@@ -785,9 +797,12 @@ export async function extractPdfPageImages(
         ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
       } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
         ctm = Util.transform(ctm, args as number[]);
-      } else if (fn === OPS.paintFormXObjectBegin && Array.isArray(args) && args[0]) {
+      } else if (fn === OPS.paintFormXObjectBegin) {
+        // Always push stack even if args[0] is null/omitted so paintFormXObjectEnd stays balanced
         ctmStack.push([...ctm]);
-        ctm = Util.transform(ctm, args[0] as number[]);
+        if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length >= 6) {
+          ctm = Util.transform(ctm, args[0] as number[]);
+        }
       } else if (fn === OPS.paintFormXObjectEnd) {
         ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
       } else if (
@@ -796,13 +811,15 @@ export async function extractPdfPageImages(
         fn === OPS.paintImageXObjectRepeat
       ) {
         let imgObj: unknown = null;
+        let objName = '';
         if (fn === OPS.paintInlineImageXObject) {
           imgObj = args?.[0];
+          objName = `inline_${i}`;
         } else if (args?.[0]) {
-          const name = String(args[0]);
+          objName = String(args[0]);
           imgObj =
-            (await resolvePdfObj(pdfPage.objs, name)) ||
-            (await resolvePdfObj(pdfPage.commonObjs, name));
+            (await resolvePdfObj(pdfPage.objs, objName)) ||
+            (await resolvePdfObj(pdfPage.commonObjs, objName));
         }
 
         const encoded = imageObjectToPngBytes(imgObj);
@@ -826,6 +843,7 @@ export async function extractPdfPageImages(
         // Skip tiny 1–3px spacer artifacts
         if (rw < 8 || rh < 8) continue;
 
+        const fp = byteFingerprint(encoded.pngBytes);
         const cand: ExtractedPdfImage = {
           id: `${page.id}_img_${i}`,
           pngBytes: encoded.pngBytes,
@@ -837,7 +855,10 @@ export async function extractPdfPageImages(
           pixelH: encoded.pixelH,
         };
 
-        // Deduplicate identical/overlapping draws (e.g. FormXObject + clip mask or repeated logo draw)
+        // Deduplicate:
+        // 1) Overlapping bounding boxes (IoU > 0.35 or close origin)
+        // 2) Same PDF image XObject name drawn again on the same page (unless far-apart tiny icon)
+        // 3) Identical PNG byte fingerprint (catches duplicate logo draws even at shifted Y/X!)
         const dupIdx = results.findIndex((ex) => {
           const ix0 = Math.max(ex.x, cand.x);
           const iy0 = Math.max(ex.y, cand.y);
@@ -849,17 +870,24 @@ export async function extractPdfPageImages(
           const areaA = ex.w * ex.h;
           const areaB = cand.w * cand.h;
           const union = Math.max(areaA + areaB - inter, 1e-6);
-          const closeOrigin = Math.abs(ex.x - cand.x) < 0.03 && Math.abs(ex.y - cand.y) < 0.03;
-          return inter / union > 0.5 || closeOrigin;
+          const closeOrigin = Math.abs(ex.x - cand.x) < 0.035 && Math.abs(ex.y - cand.y) < 0.035;
+          const exMeta = metaById.get(ex.id);
+          const sameContent = Boolean(exMeta && exMeta.fp === fp);
+          const sameObj = Boolean(exMeta && objName && !objName.startsWith('inline_') && exMeta.objName === objName);
+          const isLogoSized = cand.w >= 0.08 || ex.w >= 0.08 || Math.abs(ex.y - cand.y) < 0.25;
+          return inter / union > 0.35 || closeOrigin || (sameContent && isLogoSized) || (sameObj && isLogoSized);
         });
 
         if (dupIdx >= 0) {
           // Keep the higher-resolution image
           if (cand.pixelW * cand.pixelH > results[dupIdx].pixelW * results[dupIdx].pixelH) {
+            metaById.delete(results[dupIdx].id);
             results[dupIdx] = cand;
+            metaById.set(cand.id, { fp, objName });
           }
         } else {
           results.push(cand);
+          metaById.set(cand.id, { fp, objName });
         }
       }
     }
@@ -944,9 +972,11 @@ export async function extractPdfPageGridAndSpans(
       else if (fn === OPS.restore) ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
       else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
         ctm = Util.transform(ctm, args as number[]);
-      } else if (fn === OPS.paintFormXObjectBegin && Array.isArray(args) && args[0]) {
+      } else if (fn === OPS.paintFormXObjectBegin) {
         ctmStack.push([...ctm]);
-        ctm = Util.transform(ctm, args[0] as number[]);
+        if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length >= 6) {
+          ctm = Util.transform(ctm, args[0] as number[]);
+        }
       } else if (fn === OPS.paintFormXObjectEnd) {
         ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
       } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {

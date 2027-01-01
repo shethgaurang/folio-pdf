@@ -586,14 +586,16 @@ export async function pdfPagesToRealDocxBlob(
           im.w < 0.45
       );
 
-      flushImagesAbove(item.y - (sideImg ? 0.03 : 0.005));
-
       if (sideImg) {
+        // Mark sideImg as consumed BEFORE flushing images above, otherwise any logo whose top
+        // sits >0.03 above the title row gets emitted BOTH standalone AND inside the header table.
         usedImgIds.add(sideImg.id);
+        flushImagesAbove(Math.min(item.y - 0.005, sideImg.y - 0.005));
+
         const overlappingRows: typeof item.spans[] = [];
         while (fi < flow.length && flow[fi].kind === 'row') {
           const rItem = flow[fi] as Extract<FlowItem, { kind: 'row' }>;
-          if (rItem.y <= sideImg.y + sideImg.h + 0.02) {
+          if (overlappingRows.length === 0 || rItem.y <= sideImg.y + sideImg.h + 0.035) {
             overlappingRows.push(rItem.spans);
             fi += 1;
           } else {
@@ -604,6 +606,7 @@ export async function pdfPagesToRealDocxBlob(
         const imgCell = new TableCell({
           width: { size: 30, type: WidthType.PERCENTAGE },
           borders: noBorder,
+          margins: { top: 0, bottom: 0, left: 0, right: 80 },
           verticalAlign: VerticalAlign.CENTER,
           children: [
             new Paragraph({
@@ -615,6 +618,7 @@ export async function pdfPagesToRealDocxBlob(
         const textCell = new TableCell({
           width: { size: 70, type: WidthType.PERCENTAGE },
           borders: noBorder,
+          margins: { top: 0, bottom: 0, left: 40, right: 0 },
           verticalAlign: VerticalAlign.CENTER,
           children: overlappingRows.map((rowSpans) => {
             const first = rowSpans[0];
@@ -645,6 +649,8 @@ export async function pdfPagesToRealDocxBlob(
         children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
         continue;
       }
+
+      flushImagesAbove(item.y - 0.005);
 
       // Single unbordered row: if 2+ spaced spans (e.g. "Department Name :- IT" ... "Capex Number :- ARA00140"),
       // render as a CLEAN BORDERLESS, UNSHADED row table so left & right align accurately!
