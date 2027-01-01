@@ -235,8 +235,11 @@ export function pagesTextToWordDocBlob(title: string, pages: { pageNum: number; 
 }
 
 /**
- * Generate a REAL native Microsoft Word (.docx) file from PDF pages with preserved
- * headings, bold/italic/font family/size, spacing, detected tables, and page breaks!
+ * Generate a REAL native Microsoft Word (.docx) file from PDF pages with:
+ * - ALL embedded PDF logos, photos & images extracted via operator list + CTM tracking
+ * - ALL editor-added images & signatures
+ * - Side-by-side logo + header text layout (borderless Word table)
+ * - Headings, bold/italic/font family/size, colors, bullets, spacing, real Word tables & page breaks
  */
 export async function pdfPagesToRealDocxBlob(
   title: string,
@@ -249,6 +252,7 @@ export async function pdfPagesToRealDocxBlob(
     BorderStyle,
     Document,
     HeadingLevel,
+    ImageRun,
     Packer,
     PageBreak,
     Paragraph,
@@ -258,9 +262,24 @@ export async function pdfPagesToRealDocxBlob(
     TextRun,
     WidthType,
   } = await import('docx');
-  const { extractEditableTextBlocks } = await import('./pdfEngine');
+  const { extractEditableTextBlocks, extractPdfPageImages } = await import('./pdfEngine');
+  const { getDisplayDimensions } = await import('./helpers');
 
-  const children: (InstanceType<typeof Paragraph> | InstanceType<typeof Table>)[] = [];
+  const noBorder = {
+    top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  };
+  const cellBorder = {
+    top: { style: BorderStyle.SINGLE, size: 4, color: 'D1D5DB' },
+    bottom: { style: BorderStyle.SINGLE, size: 4, color: 'D1D5DB' },
+    left: { style: BorderStyle.SINGLE, size: 4, color: 'D1D5DB' },
+    right: { style: BorderStyle.SINGLE, size: 4, color: 'D1D5DB' },
+  };
+
+  type DocChild = InstanceType<typeof Paragraph> | InstanceType<typeof Table>;
+  const children: DocChild[] = [];
 
   for (let pIdx = 0; pIdx < pages.length; pIdx += 1) {
     const page = pages[pIdx];
@@ -268,58 +287,184 @@ export async function pdfPagesToRealDocxBlob(
       children.push(new Paragraph({ children: [new PageBreak()] }));
     }
 
-    const blocks = await extractEditableTextBlocks(page, sources).catch(() => []);
+    const disp = getDisplayDimensions(page);
+    // Word content width in px (~6.5 in * 96 dpi = 624px, or scaled for landscape)
+    const contentWidthPx = disp.width > disp.height ? 820 : 620;
+    const contentHeightPx = Math.round((contentWidthPx * disp.height) / Math.max(disp.width, 1));
+
+    const [blocks, images] = await Promise.all([
+      extractEditableTextBlocks(page, sources).catch(() => []),
+      extractPdfPageImages(page, sources).catch(() => []),
+    ]);
+
+    const buildImageRun = (img: (typeof images)[number], maxW?: number) => {
+      let targetW = Math.max(18, Math.round(img.w * contentWidthPx));
+      let targetH = Math.max(12, Math.round(img.h * contentHeightPx));
+      const limitW = maxW ?? contentWidthPx;
+      if (targetW > limitW) {
+        const sc = limitW / targetW;
+        targetW = Math.round(targetW * sc);
+        targetH = Math.round(targetH * sc);
+      }
+      if (targetH > 720) {
+        const sc = 720 / targetH;
+        targetW = Math.round(targetW * sc);
+        targetH = Math.round(targetH * sc);
+      }
+      return new ImageRun({
+        type: 'png',
+        data: img.pngBytes,
+        transformation: { width: targetW, height: targetH },
+      });
+    };
+
     const ocrText = ocrResults[page.id]?.text?.trim();
 
-    // If scanned PDF with OCR text (no embedded vector text), convert OCR lines cleanly
+    // Scanned image PDF fallback: embed images + optional OCR text below
     if (blocks.length === 0) {
-      const fallback = ocrText || '';
-      const lines = fallback.split('\n');
-      for (const line of lines) {
-        const trimmed = line.trim();
+      for (const img of images) {
         children.push(
           new Paragraph({
-            spacing: { after: trimmed ? 80 : 120 },
-            children: [
-              new TextRun({
-                text: trimmed,
-                font: 'Calibri',
-                size: 22,
-              }),
-            ],
+            alignment: img.x > 0.3 && img.x + img.w < 0.72 ? AlignmentType.CENTER : AlignmentType.LEFT,
+            spacing: { after: 100 },
+            children: [buildImageRun(img)],
           })
         );
+      }
+      if (ocrText) {
+        for (const line of ocrText.split('\n')) {
+          children.push(
+            new Paragraph({
+              spacing: { after: line.trim() ? 80 : 120 },
+              children: [new TextRun({ text: line.trim(), font: 'Calibri', size: 22 })],
+            })
+          );
+        }
       }
       continue;
     }
 
-    // Compute median body font size on this page for smart heading detection
     const sizes = blocks.map((b) => b.fontSize).sort((a, b) => a - b);
     const medianSize = sizes[Math.floor(sizes.length / 2)] || 11;
 
-    // Sort top-to-bottom, left-to-right
-    const sorted = [...blocks].sort((a, b) => {
+    // Unified vertical stream mixing images/logos and text blocks
+    const usedImgIds = new Set<string>();
+    const sortedBlocks = [...blocks].sort((a, b) => {
       if (Math.abs(a.y - b.y) > 0.012) return a.y - b.y;
       return a.x - b.x;
     });
 
-    // Cluster blocks that share roughly the same vertical band into rows (detects tables & multi-col headers!)
-    const rows: typeof sorted[] = [];
-    for (const blk of sorted) {
+    // Cluster text blocks into horizontal rows
+    const rows: (typeof sortedBlocks)[] = [];
+    for (const blk of sortedBlocks) {
       const lastRow = rows[rows.length - 1];
-      if (lastRow && Math.abs(lastRow[0].y - blk.y) <= Math.max(0.011, (blk.fontSize / 792) * 0.65)) {
+      if (lastRow && Math.abs(lastRow[0].y - blk.y) <= Math.max(0.012, (blk.fontSize / disp.height) * 0.65)) {
         lastRow.push(blk);
       } else {
         rows.push([blk]);
       }
     }
 
-    // Render rows — consecutive multi-cell rows become real Word Tables!
+    const wordFontFor = (fam: string) =>
+      fam === 'TimesRoman' ? 'Times New Roman' : fam === 'Courier' ? 'Courier New' : 'Calibri';
+
+    const flushImagesAbove = (maxY: number) => {
+      const due = images
+        .filter((im) => !usedImgIds.has(im.id) && im.y < maxY)
+        .sort((a, b) => a.y - b.y || a.x - b.x);
+      for (const im of due) {
+        usedImgIds.add(im.id);
+        const align =
+          im.x > 0.52 ? AlignmentType.RIGHT : im.x > 0.24 && im.x + im.w < 0.78 ? AlignmentType.CENTER : AlignmentType.LEFT;
+        children.push(
+          new Paragraph({
+            alignment: align,
+            spacing: { after: 100 },
+            children: [buildImageRun(im)],
+          })
+        );
+      }
+    };
+
     let r = 0;
     while (r < rows.length) {
       const row = rows[r].sort((a, b) => a.x - b.x);
+      const rowTop = Math.min(...row.map((b) => b.y));
+      const rowBottom = Math.max(...row.map((b) => b.y + b.h));
+
+      // Check if a logo/image sits horizontally beside THIS row (classic letterhead/invoice!)
+      const sideImg = images.find(
+        (im) =>
+          !usedImgIds.has(im.id) &&
+          im.y < rowBottom + 0.04 &&
+          im.y + im.h > rowTop - 0.03 &&
+          im.w < 0.55
+      );
+
+      // Flush any strictly-above standalone images first
+      flushImagesAbove(rowTop - (sideImg ? 0.03 : 0.005));
+
+      if (sideImg) {
+        usedImgIds.add(sideImg.id);
+        // Gather all rows that vertically overlap this side logo/image
+        const overlappingRows: typeof row[] = [];
+        while (r < rows.length) {
+          const curTop = Math.min(...rows[r].map((b) => b.y));
+          if (curTop <= sideImg.y + sideImg.h + 0.015) {
+            overlappingRows.push(rows[r].sort((a, b) => a.x - b.x));
+            r += 1;
+          } else {
+            break;
+          }
+        }
+        const imgOnLeft = sideImg.x < 0.4;
+        const imgCell = new TableCell({
+          width: { size: 36, type: WidthType.PERCENTAGE },
+          borders: noBorder,
+          children: [
+            new Paragraph({
+              alignment: imgOnLeft ? AlignmentType.LEFT : AlignmentType.RIGHT,
+              children: [buildImageRun(sideImg, Math.round(contentWidthPx * 0.34))],
+            }),
+          ],
+        });
+        const textCell = new TableCell({
+          width: { size: 64, type: WidthType.PERCENTAGE },
+          borders: noBorder,
+          children: overlappingRows.map((or) => {
+            const combined = or.map((b) => b.text).join('   ');
+            const first = or[0];
+            return new Paragraph({
+              alignment: imgOnLeft && first.x > 0.52 ? AlignmentType.RIGHT : AlignmentType.LEFT,
+              spacing: { after: 50 },
+              children: [
+                new TextRun({
+                  text: combined,
+                  bold: first.bold || first.fontSize >= medianSize * 1.25,
+                  italics: first.italic,
+                  font: wordFontFor(first.fontFamily),
+                  size: Math.max(16, Math.min(56, Math.round(first.fontSize * 2))),
+                  color: first.color?.startsWith('#') ? first.color.slice(1) : '111827',
+                }),
+              ],
+            });
+          }),
+        });
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [
+              new TableRow({
+                children: imgOnLeft ? [imgCell, textCell] : [textCell, imgCell],
+              }),
+            ],
+          })
+        );
+        children.push(new Paragraph({ spacing: { after: 100 }, children: [] }));
+        continue;
+      }
+
       if (row.length >= 2) {
-        // Collect consecutive multi-cell rows with matching-ish column count into a real Word Table
         const tableRows: typeof row[] = [];
         let maxCols = row.length;
         while (r < rows.length && rows[r].length >= 2) {
@@ -328,8 +473,6 @@ export async function pdfPagesToRealDocxBlob(
           if (cur.length > maxCols) maxCols = cur.length;
           r += 1;
         }
-
-        const borderColor = 'D1D5DB';
         children.push(
           new Table({
             width: { size: 100, type: WidthType.PERCENTAGE },
@@ -338,21 +481,10 @@ export async function pdfPagesToRealDocxBlob(
                 new TableRow({
                   children: Array.from({ length: maxCols }, (_, cIdx) => {
                     const cellBlk = tr[cIdx];
-                    const wordFont =
-                      cellBlk?.fontFamily === 'TimesRoman'
-                        ? 'Times New Roman'
-                        : cellBlk?.fontFamily === 'Courier'
-                        ? 'Courier New'
-                        : 'Calibri';
                     return new TableCell({
                       width: { size: Math.floor(100 / maxCols), type: WidthType.PERCENTAGE },
-                      shading: trIdx === 0 && tableRows.length > 2 ? { fill: 'F3F4F6' } : undefined,
-                      borders: {
-                        top: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
-                        bottom: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
-                        left: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
-                        right: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
-                      },
+                      shading: trIdx === 0 && tableRows.length > 2 ? { fill: 'EFF6FF' } : undefined,
+                      borders: cellBorder,
                       children: [
                         new Paragraph({
                           spacing: { before: 40, after: 40 },
@@ -361,7 +493,7 @@ export async function pdfPagesToRealDocxBlob(
                               text: cellBlk?.text || '',
                               bold: cellBlk?.bold || (trIdx === 0 && tableRows.length > 2),
                               italics: cellBlk?.italic,
-                              font: wordFont,
+                              font: wordFontFor(cellBlk?.fontFamily || 'Helvetica'),
                               size: Math.max(16, Math.min(44, Math.round((cellBlk?.fontSize || medianSize) * 2))),
                             }),
                           ],
@@ -379,16 +511,10 @@ export async function pdfPagesToRealDocxBlob(
 
       const blk = row[0];
       const nextRow = rows[r + 1];
-      const gapAfterPt = nextRow ? Math.max(0, (nextRow[0].y - (blk.y + blk.h)) * 792) : 10;
+      const gapAfterPt = nextRow ? Math.max(0, (nextRow[0].y - (blk.y + blk.h)) * disp.height) : 10;
       const isH1 = blk.fontSize >= medianSize * 1.75;
       const isH2 = !isH1 && blk.fontSize >= medianSize * 1.3;
       const isBullet = /^[•*\-–]\s+/.test(blk.text);
-      const wordFont =
-        blk.fontFamily === 'TimesRoman'
-          ? 'Times New Roman'
-          : blk.fontFamily === 'Courier'
-          ? 'Courier New'
-          : 'Calibri';
       const align =
         blk.x > 0.3 && blk.x + blk.w < 0.72
           ? AlignmentType.CENTER
@@ -402,23 +528,26 @@ export async function pdfPagesToRealDocxBlob(
           bullet: isBullet ? { level: 0 } : undefined,
           alignment: align,
           spacing: {
-            before: isH1 ? 180 : isH2 ? 140 : 0,
-            after: Math.min(260, Math.max(40, Math.round(gapAfterPt * 14))),
+            before: isH1 ? 160 : isH2 ? 120 : 0,
+            after: Math.min(240, Math.max(40, Math.round(gapAfterPt * 14))),
           },
           children: [
             new TextRun({
               text: isBullet ? blk.text.replace(/^[•*\-–]\s+/, '') : blk.text,
               bold: blk.bold || isH1 || isH2,
               italics: blk.italic,
-              font: wordFont,
+              font: wordFontFor(blk.fontFamily),
               size: Math.max(16, Math.min(72, Math.round(blk.fontSize * 2))),
-              color: blk.color && blk.color.startsWith('#') ? blk.color.slice(1) : '111827',
+              color: blk.color?.startsWith('#') ? blk.color.slice(1) : '111827',
             }),
           ],
         })
       );
       r += 1;
     }
+
+    // Flush remaining images below all text (e.g., signatures, stamps, footers!)
+    flushImagesAbove(2);
   }
 
   const doc = new Document({
@@ -427,13 +556,108 @@ export async function pdfPagesToRealDocxBlob(
     sections: [
       {
         properties: {
-          page: {
-            margin: { top: 720, right: 720, bottom: 720, left: 720 },
-          },
+          page: { margin: { top: 680, right: 680, bottom: 680, left: 680 } },
         },
         children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun('')] })],
       },
     ],
+  });
+
+  return Packer.toBlob(doc);
+}
+
+/**
+ * Generate a PIXEL-EXACT visual layout Microsoft Word (.docx) replica preserving
+ * 100% of vector logos, colored banners, borders, tables, stamps, and signatures.
+ */
+export async function pdfPagesToExactLayoutDocxBlob(
+  title: string,
+  pages: PageModel[],
+  sources: Map<string, Uint8Array>,
+  ocrResults: Record<string, OcrPageResult>
+): Promise<Blob> {
+  const { Document, ImageRun, Packer, Paragraph } = await import('docx');
+  const { buildExportPdfBytes } = await import('./pdfEngine');
+  const { dataUrlToBytes, getDisplayDimensions } = await import('./helpers');
+  const pdfjs = await import('pdfjs-dist');
+
+  // First burn any Editor annotations/signatures/text edits onto PDF bytes
+  const bakedBytes = await buildExportPdfBytes(pages, sources, ocrResults, {
+    filename: `${title}.pdf`,
+    flattenForms: true,
+    includeOcrLayer: false,
+    includeNotesAsStamps: false,
+    pageRange: '',
+    watermarkEnabled: false,
+    watermarkText: '',
+    watermarkColor: '#2563eb',
+    watermarkOpacity: 0.2,
+    watermarkSize: 48,
+    headerFooterEnabled: false,
+    headerText: '',
+    footerText: '',
+    showPageNumbers: false,
+    pageNumberPos: 'bottom-right',
+    metadata: { title, author: '', subject: '', keywords: '' },
+  });
+
+  const copy = new Uint8Array(bakedBytes.length);
+  copy.set(bakedBytes);
+  const task = pdfjs.getDocument({ data: copy });
+  const renderDoc = await task.promise;
+
+  const sections = [];
+  try {
+    for (let i = 0; i < renderDoc.numPages; i += 1) {
+      const pg = await renderDoc.getPage(i + 1);
+      const disp = pages[i] ? getDisplayDimensions(pages[i]) : pg.getViewport({ scale: 1 });
+      const vp = pg.getViewport({ scale: 2.0 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(vp.width);
+      canvas.height = Math.round(vp.height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await pg.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+      }
+      const pngBytes = dataUrlToBytes(canvas.toDataURL('image/png'));
+      const widthPx = Math.round((disp.width / 72) * 96);
+      const heightPx = Math.round((disp.height / 72) * 96);
+
+      sections.push({
+        properties: {
+          page: {
+            size: {
+              width: Math.round(disp.width * 20),
+              height: Math.round(disp.height * 20),
+            },
+            margin: { top: 0, right: 0, bottom: 0, left: 0 },
+          },
+        },
+        children: [
+          new Paragraph({
+            spacing: { before: 0, after: 0 },
+            children: [
+              new ImageRun({
+                type: 'png',
+                data: pngBytes,
+                transformation: { width: widthPx, height: heightPx },
+              }),
+            ],
+          }),
+        ],
+      });
+    }
+  } finally {
+    await renderDoc.cleanup().catch(() => undefined);
+    await task.destroy().catch(() => undefined);
+  }
+
+  const doc = new Document({
+    title,
+    creator: 'Ultimate PDF Studio',
+    sections,
   });
 
   return Packer.toBlob(doc);

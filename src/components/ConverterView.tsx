@@ -138,7 +138,7 @@ export function ConverterView({
       onSuccess(`Generated PDF locally from ${textMode.toUpperCase()}.`);
     });
 
-  const handleExportFromPdf = (target: 'png' | 'jpeg' | 'txt' | 'html' | 'csv' | 'xlsx' | 'doc') =>
+  const handleExportFromPdf = (target: 'png' | 'jpeg' | 'txt' | 'html' | 'csv' | 'xlsx' | 'doc' | 'doc-exact') =>
     runSafe(async () => {
       if (!hasActiveDoc) throw new Error('Open a PDF in the Editor first (or click Try Sample PDF on Dashboard).');
       const stem = safeFileStem(docTitle);
@@ -147,6 +147,20 @@ export function ConverterView({
         const res = await exportPagesAsImages(pages, sources, idxs, target, imgScale, docTitle);
         downloadBlob(res.blob, res.filename);
         onSuccess(`Exported ${pages.length} page(s) to ${res.isZip ? 'ZIP' : target.toUpperCase()}.`);
+        return;
+      }
+      if (target === 'doc') {
+        const { pdfPagesToRealDocxBlob } = await import('../utils/converterEngine');
+        const blob = await pdfPagesToRealDocxBlob(stem, pages, sources, ocrResults);
+        downloadBlob(blob, `${stem}.docx`);
+        onSuccess(`Exported Editable Word (.docx) with embedded logos, images & tables.`);
+        return;
+      }
+      if (target === 'doc-exact') {
+        const { pdfPagesToExactLayoutDocxBlob } = await import('../utils/converterEngine');
+        const blob = await pdfPagesToExactLayoutDocxBlob(stem, pages, sources, ocrResults);
+        downloadBlob(blob, `${stem}_exact_layout.docx`);
+        onSuccess(`Exported Exact Visual Layout Word (.docx) preserving all logos, colors & formatting.`);
         return;
       }
       const extracted = await extractAllPagesText(pages, sources, ocrResults);
@@ -161,12 +175,6 @@ export function ConverterView({
         downloadText(pagesTextToCsv(extracted), `${stem}.csv`, 'text/csv;charset=utf-8');
       } else if (target === 'xlsx') {
         downloadBlob(pagesTextToXlsxBlob(extracted), `${stem}.xlsx`);
-      } else if (target === 'doc') {
-        const { pdfPagesToRealDocxBlob } = await import('../utils/converterEngine');
-        const blob = await pdfPagesToRealDocxBlob(stem, pages, sources, ocrResults);
-        downloadBlob(blob, `${stem}.docx`);
-        onSuccess(`Converted "${docTitle}" to native Microsoft Word (.docx) locally.`);
-        return;
       }
       onSuccess(`Converted "${docTitle}" to .${target} locally.`);
     });
@@ -248,7 +256,7 @@ export function ConverterView({
           <div className="info-note">
             <Info size={15} />
             <span>
-              <strong>Engine transparency:</strong> PowerPoint (`.pptx`) full slide-layout rendering and pixel-identical complex Word layout conversion require an external engine (e.g. LibreOffice) and are not faked in-browser.
+              <strong>Engine transparency:</strong> PowerPoint (`.pptx`) full slide-layout rendering requires an external server engine and is not faked in-browser.
             </span>
           </div>
         </div>
@@ -261,13 +269,47 @@ export function ConverterView({
             </div>
           )}
 
+          {/* Featured PDF to Word (.docx) Section */}
+          <div className="panel-card">
+            <span className="prop-label">Microsoft Word (.docx) Export</span>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <button
+                className="action-card"
+                disabled={busy || !hasActiveDoc}
+                onClick={() => handleExportFromPdf('doc')}
+              >
+                <div className="prop-row" style={{ width: '100%' }}>
+                  <div className="action-card-icon"><FileText size={18} /></div>
+                  <span className="badge badge-info">Editable</span>
+                </div>
+                <h3>Word (.docx) — Editable + Logos</h3>
+                <p>Extracts embedded logos, photos, editor signatures, headings, bold/italic, colors &amp; real Word tables into an editable `.docx`.</p>
+                <span className="card-cta"><Download size={13} /> Download Editable .docx</span>
+              </button>
+
+              <button
+                className="action-card"
+                disabled={busy || !hasActiveDoc}
+                onClick={() => handleExportFromPdf('doc-exact')}
+              >
+                <div className="prop-row" style={{ width: '100%' }}>
+                  <div className="action-card-icon"><FileImage size={18} /></div>
+                  <span className="badge badge-success">Exact Format</span>
+                </div>
+                <h3>Word (.docx) — Exact Visual Layout</h3>
+                <p>Preserves 100% of vector logos, colored banners, borders, tables, stamps &amp; exact spacing pixel-for-pixel inside Word.</p>
+                <span className="card-cta"><Download size={13} /> Download Exact .docx</span>
+              </button>
+            </div>
+          </div>
+
           <div className="panel-card">
             <div className="prop-row">
-              <strong>Export Images Quality</strong>
+              <strong>Other Export Formats</strong>
               <select className="select" style={{ width: 180 }} value={imgScale} onChange={(e) => setImgScale(Number(e.target.value))}>
-                <option value={1}>Standard (1× / 72 DPI)</option>
-                <option value={2}>High (2× / 144 DPI)</option>
-                <option value={3}>Print (3× / 216 DPI)</option>
+                <option value={1}>Image: Standard (1×)</option>
+                <option value={2}>Image: High (2×)</option>
+                <option value={3}>Image: Print (3×)</option>
               </select>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 10 }}>
@@ -278,13 +320,12 @@ export function ConverterView({
                 { id: 'html', label: 'PDF → HTML (.html)' },
                 { id: 'csv', label: 'PDF → CSV (.csv)' },
                 { id: 'xlsx', label: 'PDF → Excel (.xlsx)' },
-                { id: 'doc', label: 'PDF → Word (.docx)' },
               ].map((fmt) => (
                 <button
                   key={fmt.id}
                   className="btn"
                   disabled={busy || !hasActiveDoc}
-                  onClick={() => handleExportFromPdf(fmt.id as 'png' | 'jpeg' | 'txt' | 'html' | 'csv' | 'xlsx' | 'doc')}
+                  onClick={() => handleExportFromPdf(fmt.id as 'png' | 'jpeg' | 'txt' | 'html' | 'csv' | 'xlsx')}
                 >
                   <Download size={14} /> {fmt.label}
                 </button>

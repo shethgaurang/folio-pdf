@@ -572,6 +572,279 @@ export async function extractEditableTextBlocks(
   });
 }
 
+export interface ExtractedPdfImage {
+  id: string;
+  pngBytes: Uint8Array;
+  x: number; // 0..1 normalized to displayed page width
+  y: number; // 0..1 normalized to displayed page height
+  w: number;
+  h: number;
+  pixelW: number;
+  pixelH: number;
+}
+
+function imageObjectToPngBytes(imgObj: unknown): { pngBytes: Uint8Array; pixelW: number; pixelH: number } | null {
+  if (!imgObj || typeof imgObj !== 'object') return null;
+  const obj = imgObj as {
+    bitmap?: ImageBitmap;
+    width?: number;
+    height?: number;
+    data?: Uint8ClampedArray | Uint8Array;
+    kind?: number;
+  };
+
+  if (obj.bitmap) {
+    const bmp = obj.bitmap;
+    const c = document.createElement('canvas');
+    c.width = bmp.width;
+    c.height = bmp.height;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(bmp, 0, 0);
+    return { pngBytes: dataUrlToBytes(c.toDataURL('image/png')), pixelW: bmp.width, pixelH: bmp.height };
+  }
+
+  if (typeof HTMLCanvasElement !== 'undefined' && imgObj instanceof HTMLCanvasElement) {
+    return {
+      pngBytes: dataUrlToBytes(imgObj.toDataURL('image/png')),
+      pixelW: imgObj.width,
+      pixelH: imgObj.height,
+    };
+  }
+
+  if (typeof HTMLImageElement !== 'undefined' && imgObj instanceof HTMLImageElement) {
+    const w = imgObj.naturalWidth || imgObj.width;
+    const h = imgObj.naturalHeight || imgObj.height;
+    if (!w || !h) return null;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.getContext('2d')?.drawImage(imgObj, 0, 0, w, h);
+    return { pngBytes: dataUrlToBytes(c.toDataURL('image/png')), pixelW: w, pixelH: h };
+  }
+
+  if (obj.data && obj.width && obj.height) {
+    const w = obj.width;
+    const h = obj.height;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    const imgData = ctx.createImageData(w, h);
+    const dst = imgData.data;
+    const src = obj.data;
+    const total = w * h;
+    if (src.length === total * 4) {
+      dst.set(src);
+    } else if (src.length === total * 3) {
+      for (let i = 0; i < total; i += 1) {
+        dst[i * 4] = src[i * 3];
+        dst[i * 4 + 1] = src[i * 3 + 1];
+        dst[i * 4 + 2] = src[i * 3 + 2];
+        dst[i * 4 + 3] = 255;
+      }
+    } else if (src.length === total) {
+      for (let i = 0; i < total; i += 1) {
+        dst[i * 4] = src[i];
+        dst[i * 4 + 1] = src[i];
+        dst[i * 4 + 2] = src[i];
+        dst[i * 4 + 3] = 255;
+      }
+    } else if (obj.kind === 1) {
+      // 1-bpp grayscale mask
+      for (let i = 0; i < total; i += 1) {
+        const byte = src[i >> 3] ?? 0;
+        const bit = (byte >> (7 - (i & 7))) & 1;
+        const val = bit ? 255 : 0;
+        dst[i * 4] = val;
+        dst[i * 4 + 1] = val;
+        dst[i * 4 + 2] = val;
+        dst[i * 4 + 3] = 255;
+      }
+    } else {
+      return null;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return { pngBytes: dataUrlToBytes(c.toDataURL('image/png')), pixelW: w, pixelH: h };
+  }
+
+  return null;
+}
+
+function resolvePdfObj(objs: { get: (id: string, cb?: (v: unknown) => void) => unknown }, id: string): Promise<unknown> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: unknown) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => finish(null), 1200);
+    try {
+      const direct = objs.get(id, (val) => {
+        clearTimeout(timer);
+        finish(val);
+      });
+      if (direct) {
+        clearTimeout(timer);
+        finish(direct);
+      }
+    } catch {
+      clearTimeout(timer);
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Extract all embedded logos, photos, and raster images from a PDF page
+ * along with their exact normalized bounding boxes on the displayed page.
+ */
+export async function extractPdfPageImages(
+  page: PageModel,
+  sources: Map<string, Uint8Array>
+): Promise<ExtractedPdfImage[]> {
+  const results: ExtractedPdfImage[] = [];
+
+  // 1. Also include any images/signatures added inside the PDF Editor
+  for (const annot of page.annotations) {
+    if ((annot.type === 'image' || annot.type === 'signature') && annot.dataUrl) {
+      try {
+        results.push({
+          id: annot.id,
+          pngBytes: dataUrlToBytes(annot.dataUrl),
+          x: annot.x,
+          y: annot.y,
+          w: annot.w,
+          h: annot.h,
+          pixelW: Math.max(120, Math.round(annot.w * 600)),
+          pixelH: Math.max(60, Math.round(annot.h * 800)),
+        });
+      } catch {
+        // Skip invalid annotation image
+      }
+    }
+  }
+
+  // Image-only page (created from an uploaded photo/scan)
+  if (page.sourceId === '__image__' && page.imageDataUrl) {
+    try {
+      results.push({
+        id: `${page.id}_fullimg`,
+        pngBytes: dataUrlToBytes(page.imageDataUrl),
+        x: 0.03,
+        y: 0.03,
+        w: 0.94,
+        h: 0.94,
+        pixelW: 800,
+        pixelH: 1000,
+      });
+    } catch {
+      // Ignore
+    }
+    return results;
+  }
+
+  if (page.sourceId === '__blank__') return results;
+  const bytes = sources.get(page.sourceId);
+  if (!bytes) return results;
+
+  try {
+    const pdfDoc = await getPdfJsDoc(page.sourceId, bytes);
+    const pdfPage = await pdfDoc.getPage(page.sourcePageIndex + 1);
+    const rot = getEffectiveRotation(page);
+    const vp = pdfPage.getViewport({ scale: 1, rotation: rot });
+    const dispW = Math.max(vp.width, 1);
+    const dispH = Math.max(vp.height, 1);
+
+    // Ensure all page image objects are decoded by rendering once to a tiny offscreen canvas
+    const warmCanvas = document.createElement('canvas');
+    warmCanvas.width = Math.max(1, Math.round(dispW * 0.5));
+    warmCanvas.height = Math.max(1, Math.round(dispH * 0.5));
+    const warmVp = pdfPage.getViewport({ scale: 0.5, rotation: rot });
+    const warmCtx = warmCanvas.getContext('2d');
+    if (warmCtx) {
+      await pdfPage.render({ canvas: warmCanvas, canvasContext: warmCtx, viewport: warmVp }).promise;
+    }
+
+    const opList = await pdfPage.getOperatorList();
+    const { OPS, Util } = pdfjsLib;
+
+    const ctmStack: number[][] = [];
+    let ctm: number[] = [1, 0, 0, 1, 0, 0];
+
+    for (let i = 0; i < opList.fnArray.length; i += 1) {
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+
+      if (fn === OPS.save) {
+        ctmStack.push([...ctm]);
+      } else if (fn === OPS.restore) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+        ctm = Util.transform(ctm, args as number[]);
+      } else if (fn === OPS.paintFormXObjectBegin && Array.isArray(args) && args[0]) {
+        ctmStack.push([...ctm]);
+        ctm = Util.transform(ctm, args[0] as number[]);
+      } else if (fn === OPS.paintFormXObjectEnd) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      } else if (
+        fn === OPS.paintImageXObject ||
+        fn === OPS.paintInlineImageXObject ||
+        fn === OPS.paintImageXObjectRepeat
+      ) {
+        let imgObj: unknown = null;
+        if (fn === OPS.paintInlineImageXObject) {
+          imgObj = args?.[0];
+        } else if (args?.[0]) {
+          const name = String(args[0]);
+          imgObj =
+            (await resolvePdfObj(pdfPage.objs, name)) ||
+            (await resolvePdfObj(pdfPage.commonObjs, name));
+        }
+
+        const encoded = imageObjectToPngBytes(imgObj);
+        if (!encoded) continue;
+
+        // Transform the unit square corners through viewport * ctm to get exact bounding box
+        const m = Util.transform(vp.transform, ctm);
+        const corners = [
+          [m[4], m[5]],
+          [m[0] + m[4], m[1] + m[5]],
+          [m[2] + m[4], m[3] + m[5]],
+          [m[0] + m[2] + m[4], m[1] + m[3] + m[5]],
+        ];
+        const minX = Math.min(...corners.map((p) => p[0]));
+        const maxX = Math.max(...corners.map((p) => p[0]));
+        const minY = Math.min(...corners.map((p) => p[1]));
+        const maxY = Math.max(...corners.map((p) => p[1]));
+        const rw = maxX - minX;
+        const rh = maxY - minY;
+
+        // Skip tiny 1–3px spacer artifacts
+        if (rw < 8 || rh < 8) continue;
+
+        results.push({
+          id: `${page.id}_img_${i}`,
+          pngBytes: encoded.pngBytes,
+          x: Math.max(0, minX / dispW),
+          y: Math.max(0, minY / dispH),
+          w: Math.min(1, rw / dispW),
+          h: Math.min(1, rh / dispH),
+          pixelW: encoded.pixelW,
+          pixelH: encoded.pixelH,
+        });
+      }
+    }
+  } catch {
+    // Non-fatal; return any editor annotations collected above
+  }
+
+  return results;
+}
+
 /**
  * Create a PageModel for a blank / lined / grid / dotted page.
  */
