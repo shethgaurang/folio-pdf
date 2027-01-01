@@ -826,7 +826,7 @@ export async function extractPdfPageImages(
         // Skip tiny 1–3px spacer artifacts
         if (rw < 8 || rh < 8) continue;
 
-        results.push({
+        const cand: ExtractedPdfImage = {
           id: `${page.id}_img_${i}`,
           pngBytes: encoded.pngBytes,
           x: Math.max(0, minX / dispW),
@@ -835,7 +835,32 @@ export async function extractPdfPageImages(
           h: Math.min(1, rh / dispH),
           pixelW: encoded.pixelW,
           pixelH: encoded.pixelH,
+        };
+
+        // Deduplicate identical/overlapping draws (e.g. FormXObject + clip mask or repeated logo draw)
+        const dupIdx = results.findIndex((ex) => {
+          const ix0 = Math.max(ex.x, cand.x);
+          const iy0 = Math.max(ex.y, cand.y);
+          const ix1 = Math.min(ex.x + ex.w, cand.x + cand.w);
+          const iy1 = Math.min(ex.y + ex.h, cand.y + cand.h);
+          const iw = Math.max(0, ix1 - ix0);
+          const ih = Math.max(0, iy1 - iy0);
+          const inter = iw * ih;
+          const areaA = ex.w * ex.h;
+          const areaB = cand.w * cand.h;
+          const union = Math.max(areaA + areaB - inter, 1e-6);
+          const closeOrigin = Math.abs(ex.x - cand.x) < 0.03 && Math.abs(ex.y - cand.y) < 0.03;
+          return inter / union > 0.5 || closeOrigin;
         });
+
+        if (dupIdx >= 0) {
+          // Keep the higher-resolution image
+          if (cand.pixelW * cand.pixelH > results[dupIdx].pixelW * results[dupIdx].pixelH) {
+            results[dupIdx] = cand;
+          }
+        } else {
+          results.push(cand);
+        }
       }
     }
   } catch {
@@ -843,6 +868,256 @@ export async function extractPdfPageImages(
   }
 
   return results;
+}
+
+export interface PdfGridLine {
+  pos: number; // normalized y for hLine, normalized x for vLine
+  start: number; // normalized x0 for hLine, y0 for vLine
+  end: number; // normalized x1 for hLine, y1 for vLine
+}
+
+export interface PdfTextSpan {
+  text: string;
+  x: number; // normalized 0..1
+  y: number;
+  w: number;
+  h: number;
+  baselineY: number;
+  fontSize: number; // PDF points
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  color: string;
+}
+
+/**
+ * Extract real horizontal & vertical vector border lines (from stroked paths/rectangles)
+ * AND unmerged crisp text spans (splitting on column-sized gaps) for faithful PDF->DOCX tables.
+ */
+export async function extractPdfPageGridAndSpans(
+  page: PageModel,
+  sources: Map<string, Uint8Array>
+): Promise<{ hLines: PdfGridLine[]; vLines: PdfGridLine[]; spans: PdfTextSpan[] }> {
+  if (page.sourceId === '__blank__' || page.sourceId === '__image__') {
+    return { hLines: [], vLines: [], spans: [] };
+  }
+  const bytes = sources.get(page.sourceId);
+  if (!bytes) return { hLines: [], vLines: [], spans: [] };
+
+  const pdfDoc = await getPdfJsDoc(page.sourceId, bytes);
+  const pdfPage = await pdfDoc.getPage(page.sourcePageIndex + 1);
+  const rot = getEffectiveRotation(page);
+  const vp = pdfPage.getViewport({ scale: 1, rotation: rot });
+  const dispW = Math.max(vp.width, 1);
+  const dispH = Math.max(vp.height, 1);
+
+  const { OPS, Util } = pdfjsLib;
+  const hLines: PdfGridLine[] = [];
+  const vLines: PdfGridLine[] = [];
+
+  const pushSegment = (x0: number, y0: number, x1: number, y1: number) => {
+    const dx = Math.abs(x1 - x0);
+    const dy = Math.abs(y1 - y0);
+    if (dy <= 1.8 && dx >= 18) {
+      const a = Math.min(x0, x1) / dispW;
+      const b = Math.max(x0, x1) / dispW;
+      const py = ((y0 + y1) / 2) / dispH;
+      if (py >= 0 && py <= 1) hLines.push({ pos: py, start: Math.max(0, a), end: Math.min(1, b) });
+    } else if (dx <= 1.8 && dy >= 12) {
+      const a = Math.min(y0, y1) / dispH;
+      const b = Math.max(y0, y1) / dispH;
+      const px = ((x0 + x1) / 2) / dispW;
+      if (px >= 0 && px <= 1) vLines.push({ pos: px, start: Math.max(0, a), end: Math.min(1, b) });
+    }
+  };
+
+  try {
+    const opList = await pdfPage.getOperatorList();
+    const ctmStack: number[][] = [];
+    let ctm: number[] = [1, 0, 0, 1, 0, 0];
+
+    for (let i = 0; i < opList.fnArray.length; i += 1) {
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+
+      if (fn === OPS.save) ctmStack.push([...ctm]);
+      else if (fn === OPS.restore) ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+        ctm = Util.transform(ctm, args as number[]);
+      } else if (fn === OPS.paintFormXObjectBegin && Array.isArray(args) && args[0]) {
+        ctmStack.push([...ctm]);
+        ctm = Util.transform(ctm, args[0] as number[]);
+      } else if (fn === OPS.paintFormXObjectEnd) {
+        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+      } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
+        const paintOp = args[0] as number;
+        const isStroked =
+          paintOp === OPS.stroke ||
+          paintOp === OPS.closeStroke ||
+          paintOp === OPS.fillStroke ||
+          paintOp === OPS.eoFillStroke;
+        const buffers = args[1] as ArrayLike<number>[] | undefined;
+        if (!isStroked || !Array.isArray(buffers)) continue;
+
+        const m = Util.transform(vp.transform, ctm);
+        const txPt = (x: number, y: number): [number, number] => [
+          m[0] * x + m[2] * y + m[4],
+          m[1] * x + m[3] * y + m[5],
+        ];
+
+        for (const buf of buffers) {
+          let idx = 0;
+          let curX = 0;
+          let curY = 0;
+          let startX = 0;
+          let startY = 0;
+          while (idx < buf.length) {
+            const cmd = buf[idx++];
+            if (cmd === 0) {
+              const [px, py] = txPt(buf[idx], buf[idx + 1]);
+              idx += 2;
+              curX = startX = px;
+              curY = startY = py;
+            } else if (cmd === 1) {
+              const [px, py] = txPt(buf[idx], buf[idx + 1]);
+              idx += 2;
+              pushSegment(curX, curY, px, py);
+              curX = px;
+              curY = py;
+            } else if (cmd === 2) {
+              idx += 6;
+            } else if (cmd === 3) {
+              idx += 4;
+            } else if (cmd === 4) {
+              pushSegment(curX, curY, startX, startY);
+              curX = startX;
+              curY = startY;
+            } else {
+              break;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Continue with spans even if operator list fails
+  }
+
+  // Extract tight unmerged text spans (do NOT glue adjacent table columns together!)
+  const content = await pdfPage.getTextContent();
+  const styles = (content.styles || {}) as Record<string, { fontFamily?: string }>;
+  interface RawAtom {
+    str: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    baselineY: number;
+    fontSize: number;
+    fontName: string;
+  }
+  const atoms: RawAtom[] = [];
+  for (const item of content.items) {
+    if (!('str' in item) || !item.str || !item.str.trim()) continue;
+    const tx = Util.transform(vp.transform, item.transform as number[]);
+    const fontSize = Math.max(5, Math.hypot(tx[2], tx[3]) || item.height || 10);
+    const w = Math.max(1.5, item.width || fontSize * 0.5 * item.str.length);
+    const h = Math.max(fontSize * 1.1, item.height || fontSize);
+    const baselineY = tx[5];
+    const x = tx[4];
+    const y = baselineY - fontSize * 0.86;
+    const styleObj = styles[item.fontName];
+    let realFontName = '';
+    try {
+      const obj = pdfPage.commonObjs.has(item.fontName)
+        ? (pdfPage.commonObjs.get(item.fontName) as { name?: string } | undefined)
+        : undefined;
+      if (obj?.name) realFontName = obj.name;
+    } catch {
+      // Ignore
+    }
+    atoms.push({
+      str: item.str,
+      x,
+      y,
+      w,
+      h,
+      baselineY,
+      fontSize,
+      fontName: `${realFontName} ${item.fontName || ''} ${styleObj?.fontFamily || ''}`,
+    });
+  }
+
+  atoms.sort((a, b) => {
+    const dy = a.baselineY - b.baselineY;
+    if (Math.abs(dy) > Math.min(a.fontSize, b.fontSize) * 0.42) return dy;
+    return a.x - b.x;
+  });
+
+  // Merge ONLY true word/intra-phrase fragments (tight gap <= 0.72 * fontSize)
+  const merged: RawAtom[][] = [];
+  for (const a of atoms) {
+    const cur = merged[merged.length - 1];
+    if (!cur) {
+      merged.push([a]);
+      continue;
+    }
+    const last = cur[cur.length - 1];
+    const sameLine = Math.abs(a.baselineY - last.baselineY) <= Math.min(a.fontSize, last.fontSize) * 0.42;
+    const gap = a.x - (last.x + last.w);
+    const sameStyle = Math.abs(a.fontSize - last.fontSize) <= 1.8;
+    // Never merge across a vertical grid border line!
+    const crossesVLine =
+      sameLine &&
+      vLines.some(
+        (vl) =>
+          vl.pos * dispW > last.x + last.w - 2 &&
+          vl.pos * dispW < a.x + 2 &&
+          vl.start * dispH <= a.baselineY + 2 &&
+          vl.end * dispH >= a.baselineY - a.fontSize
+      );
+
+    if (sameLine && sameStyle && !crossesVLine && gap >= -a.fontSize * 0.45 && gap <= a.fontSize * 0.85) {
+      cur.push(a);
+    } else {
+      merged.push([a]);
+    }
+  }
+
+  const spans: PdfTextSpan[] = merged.map((grp) => {
+    let text = '';
+    for (let i = 0; i < grp.length; i += 1) {
+      const it = grp[i];
+      if (i > 0) {
+        const prev = grp[i - 1];
+        const gap = it.x - (prev.x + prev.w);
+        if (gap > it.fontSize * 0.14 && !text.endsWith(' ') && !it.str.startsWith(' ')) {
+          text += ' ';
+        }
+      }
+      text += it.str;
+    }
+    const minX = Math.min(...grp.map((g) => g.x));
+    const maxX = Math.max(...grp.map((g) => g.x + g.w));
+    const minY = Math.min(...grp.map((g) => g.y));
+    const maxY = Math.max(...grp.map((g) => g.y + g.h));
+    const st = mapPdfFontStyle(grp[0].fontName);
+    return {
+      text: text.trim(),
+      x: Math.max(0, minX / dispW),
+      y: Math.max(0, minY / dispH),
+      w: Math.min(1, (maxX - minX) / dispW),
+      h: Math.min(1, (maxY - minY) / dispH),
+      baselineY: grp[0].baselineY / dispH,
+      fontSize: Math.round((grp.reduce((s, g) => s + g.fontSize, 0) / grp.length) * 10) / 10,
+      fontFamily: st.family,
+      bold: st.bold,
+      italic: st.italic,
+      color: '#111827',
+    };
+  });
+
+  return { hLines, vLines, spans };
 }
 
 /**
