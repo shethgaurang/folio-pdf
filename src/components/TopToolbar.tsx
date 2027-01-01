@@ -6,12 +6,12 @@ import {
   Eraser,
   EyeOff,
   FilePlus,
-  FileText,
   Highlighter,
   Home,
   ImagePlus,
   Layers,
   LayoutGrid,
+  Menu,
   MessageSquarePlus,
   Minus,
   Moon,
@@ -21,7 +21,9 @@ import {
   PenLine,
   PenTool,
   Printer,
+  QrCode,
   Redo2,
+  Save,
   ScanText,
   Scissors,
   ShieldCheck,
@@ -57,6 +59,9 @@ interface TopToolbarProps {
   onToggleTheme: () => void;
   onGoHome: () => void;
   onCloseAndClear: () => void;
+  onSaveLocal: () => void;
+  onOpenQrBarcode: () => void;
+  onOpenMobileMenu: () => void;
   onOpenInsert: () => void;
   onOpenMerge: () => void;
   onOpenOrganize: () => void;
@@ -133,6 +138,9 @@ export function TopToolbar({
   onToggleTheme,
   onGoHome,
   onCloseAndClear,
+  onSaveLocal,
+  onOpenQrBarcode,
+  onOpenMobileMenu,
   onOpenInsert,
   onOpenMerge,
   onOpenOrganize,
@@ -146,30 +154,26 @@ export function TopToolbar({
   return (
     <>
       <header className="topbar">
-        {/* Left: Brand, Home, Filename, Undo/Redo */}
+        {/* Left: Mobile Menu, Home, Filename, Local Badge, Undo/Redo */}
         <div className="topbar-group">
           <button
-            id="btn-home"
-            className="brand-btn"
-            onClick={onGoHome}
-            title="All tools / Home"
+            className="icon-btn mobile-only"
+            onClick={onOpenMobileMenu}
+            title="Navigation menu"
+            aria-label="Open menu"
           >
-            <div className="brand-mark">
-              <FileText size={15} />
-            </div>
-            <span className="brand-name">Folio</span>
+            <Menu size={16} />
           </button>
 
           <button
+            id="btn-home"
             className="icon-btn"
             onClick={onGoHome}
-            title="Back to All Tools"
-            aria-label="All tools"
+            title="Dashboard / All Tools"
+            aria-label="Dashboard"
           >
             <Home size={15} />
           </button>
-
-          <div className="topbar-divider" />
 
           <input
             id="doc-title-input"
@@ -177,10 +181,10 @@ export function TopToolbar({
             value={docTitle}
             onChange={(e) => onChangeTitle(e.target.value)}
             aria-label="Document filename"
-            title="Rename exported document"
+            title="Rename document"
           />
 
-          <span className="local-pill compact" title="Opened purely in browser memory — zero cloud storage">
+          <span className="local-pill compact" title="Stored locally in browser memory & IndexedDB — zero cloud uploads">
             <ShieldCheck size={12} />
             Local
           </span>
@@ -235,8 +239,12 @@ export function TopToolbar({
           </button>
         </div>
 
-        {/* Right: Print, Clear Session, Theme, Export */}
+        {/* Right: Save Local, Print, Clear Session, Theme, Export */}
         <div className="topbar-group">
+          <button id="btn-save-local" className="btn btn-sm" onClick={onSaveLocal} title="Save draft locally in browser IndexedDB (never cloud)">
+            <Save size={14} />
+            <span>Save</span>
+          </button>
           <button id="btn-print" className="icon-btn" onClick={onPrint} title="Print PDF">
             <Printer size={15} />
           </button>
@@ -306,6 +314,15 @@ export function TopToolbar({
           >
             <ImagePlus size={14} />
             <span className="tool-label">Image</span>
+          </button>
+          <button
+            id="tool-qr"
+            className="tool-btn"
+            onClick={onOpenQrBarcode}
+            title="Generate & insert QR code or Barcode"
+          >
+            <QrCode size={14} />
+            <span className="tool-label">QR</span>
           </button>
         </div>
 
