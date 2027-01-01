@@ -485,9 +485,16 @@ export async function extractEditableTextBlocks(
     let realFontName = '';
     try {
       const obj = pdfPage.commonObjs.has(item.fontName)
-        ? (pdfPage.commonObjs.get(item.fontName) as { name?: string } | undefined)
+        ? (pdfPage.commonObjs.get(item.fontName) as { name?: string; loadedName?: string; bold?: boolean; italic?: boolean; black?: boolean } | undefined)
         : undefined;
-      if (obj?.name) realFontName = obj.name;
+      if (obj) {
+        realFontName = [
+          obj.name || '',
+          obj.loadedName || '',
+          obj.bold || obj.black ? 'Bold' : '',
+          obj.italic ? 'Italic' : '',
+        ].filter(Boolean).join(' ');
+      }
     } catch {
       // Ignore if font object not loaded
     }
@@ -902,6 +909,25 @@ export interface PdfGridLine {
   pos: number; // normalized y for hLine, normalized x for vLine
   start: number; // normalized x0 for hLine, y0 for vLine
   end: number; // normalized x1 for hLine, y1 for vLine
+  color?: string; // 6-char hex without '#'
+  thickness?: number; // points
+}
+
+export interface PdfFillRect {
+  x: number; // normalized 0..1
+  y: number;
+  w: number;
+  h: number;
+  color: string; // 6-char hex without '#'
+}
+
+export interface PdfOuterFrame {
+  left: number; // normalized 0..1
+  top: number;
+  right: number;
+  bottom: number;
+  color: string; // 6-char hex without '#'
+  thickness: number; // points
 }
 
 export interface PdfTextSpan {
@@ -915,22 +941,73 @@ export interface PdfTextSpan {
   fontFamily: FontFamilyKey;
   bold: boolean;
   italic: boolean;
-  color: string;
+  color: string; // '#rrggbb'
+}
+
+function pdfOpColorToHex6(opName: 'rgb' | 'gray' | 'cmyk', args: unknown): string | null {
+  if (!Array.isArray(args) || args.length === 0) return null;
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  if (opName === 'rgb') {
+    if (typeof args[0] === 'string' && args[0].startsWith('#') && args[0].length >= 7) {
+      return args[0].slice(1, 7).toLowerCase();
+    }
+    if (args.length >= 3) {
+      const r = Number(args[0]);
+      const g = Number(args[1]);
+      const b = Number(args[2]);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        const scale = r <= 1 && g <= 1 && b <= 1 ? 255 : 1;
+        return `${toHex(r * scale)}${toHex(g * scale)}${toHex(b * scale)}`;
+      }
+    }
+  } else if (opName === 'gray') {
+    const g = Number(args[0]);
+    if (Number.isFinite(g)) {
+      const v = g <= 1 ? g * 255 : g;
+      const hx = toHex(v);
+      return `${hx}${hx}${hx}`;
+    }
+  } else if (opName === 'cmyk' && args.length >= 4) {
+    const c = Number(args[0]);
+    const m = Number(args[1]);
+    const y = Number(args[2]);
+    const k = Number(args[3]);
+    if ([c, m, y, k].every(Number.isFinite)) {
+      return `${toHex(255 * (1 - c) * (1 - k))}${toHex(255 * (1 - m) * (1 - k))}${toHex(255 * (1 - y) * (1 - k))}`;
+    }
+  }
+  return null;
+}
+
+function isNearWhiteHex6(hex6: string): boolean {
+  const clean = hex6.replace('#', '');
+  if (clean.length !== 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return r >= 249 && g >= 249 && b >= 249;
 }
 
 /**
- * Extract real horizontal & vertical vector border lines (from stroked paths/rectangles)
- * AND unmerged crisp text spans (splitting on column-sized gaps) for faithful PDF->DOCX tables.
+ * Extract real horizontal & vertical vector border lines (both stroked paths AND thin filled rules),
+ * shaded background rectangles, outer page frame borders, and unmerged style-split text spans
+ * with real sampled ink colors for faithful PDF->DOCX reconstruction.
  */
 export async function extractPdfPageGridAndSpans(
   page: PageModel,
   sources: Map<string, Uint8Array>
-): Promise<{ hLines: PdfGridLine[]; vLines: PdfGridLine[]; spans: PdfTextSpan[] }> {
+): Promise<{
+  hLines: PdfGridLine[];
+  vLines: PdfGridLine[];
+  fillRects: PdfFillRect[];
+  outerFrame: PdfOuterFrame | null;
+  spans: PdfTextSpan[];
+}> {
   if (page.sourceId === '__blank__' || page.sourceId === '__image__') {
-    return { hLines: [], vLines: [], spans: [] };
+    return { hLines: [], vLines: [], fillRects: [], outerFrame: null, spans: [] };
   }
   const bytes = sources.get(page.sourceId);
-  if (!bytes) return { hLines: [], vLines: [], spans: [] };
+  if (!bytes) return { hLines: [], vLines: [], fillRects: [], outerFrame: null, spans: [] };
 
   const pdfDoc = await getPdfJsDoc(page.sourceId, bytes);
   const pdfPage = await pdfDoc.getPage(page.sourcePageIndex + 1);
@@ -942,43 +1019,91 @@ export async function extractPdfPageGridAndSpans(
   const { OPS, Util } = pdfjsLib;
   const hLines: PdfGridLine[] = [];
   const vLines: PdfGridLine[] = [];
+  const fillRects: PdfFillRect[] = [];
+  let outerFrame: PdfOuterFrame | null = null;
 
-  const pushSegment = (x0: number, y0: number, x1: number, y1: number) => {
+  const pushSegment = (x0: number, y0: number, x1: number, y1: number, color = '1f2937', thickness = 0.75) => {
+    if (isNearWhiteHex6(color)) return;
     const dx = Math.abs(x1 - x0);
     const dy = Math.abs(y1 - y0);
     if (dy <= 1.8 && dx >= 18) {
       const a = Math.min(x0, x1) / dispW;
       const b = Math.max(x0, x1) / dispW;
       const py = ((y0 + y1) / 2) / dispH;
-      if (py >= 0 && py <= 1) hLines.push({ pos: py, start: Math.max(0, a), end: Math.min(1, b) });
+      if (py >= 0 && py <= 1) {
+        hLines.push({ pos: py, start: Math.max(0, a), end: Math.min(1, b), color, thickness });
+      }
     } else if (dx <= 1.8 && dy >= 12) {
       const a = Math.min(y0, y1) / dispH;
       const b = Math.max(y0, y1) / dispH;
       const px = ((x0 + x1) / 2) / dispW;
-      if (px >= 0 && px <= 1) vLines.push({ pos: px, start: Math.max(0, a), end: Math.min(1, b) });
+      if (px >= 0 && px <= 1) {
+        vLines.push({ pos: px, start: Math.max(0, a), end: Math.min(1, b), color, thickness });
+      }
     }
   };
 
   try {
     const opList = await pdfPage.getOperatorList();
-    const ctmStack: number[][] = [];
+    const gsStack: { ctm: number[]; fill: string; stroke: string; lineW: number }[] = [];
     let ctm: number[] = [1, 0, 0, 1, 0, 0];
+    let fillColor = '000000';
+    let strokeColor = '000000';
+    let lineW = 0.75;
 
     for (let i = 0; i < opList.fnArray.length; i += 1) {
       const fn = opList.fnArray[i];
       const args = opList.argsArray[i];
 
-      if (fn === OPS.save) ctmStack.push([...ctm]);
-      else if (fn === OPS.restore) ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
-      else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+      if (fn === OPS.save) {
+        gsStack.push({ ctm: [...ctm], fill: fillColor, stroke: strokeColor, lineW });
+      } else if (fn === OPS.restore) {
+        const prev = gsStack.pop();
+        if (prev) {
+          ctm = prev.ctm;
+          fillColor = prev.fill;
+          strokeColor = prev.stroke;
+          lineW = prev.lineW;
+        } else {
+          ctm = [1, 0, 0, 1, 0, 0];
+        }
+      } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
         ctm = Util.transform(ctm, args as number[]);
+      } else if (fn === OPS.setLineWidth && Array.isArray(args) && Number.isFinite(Number(args[0]))) {
+        lineW = Math.max(0.25, Math.min(6, Number(args[0])));
+      } else if (fn === OPS.setFillRGBColor) {
+        const hx = pdfOpColorToHex6('rgb', args);
+        if (hx) fillColor = hx;
+      } else if (fn === OPS.setFillGray) {
+        const hx = pdfOpColorToHex6('gray', args);
+        if (hx) fillColor = hx;
+      } else if (fn === OPS.setFillCMYKColor) {
+        const hx = pdfOpColorToHex6('cmyk', args);
+        if (hx) fillColor = hx;
+      } else if (fn === OPS.setStrokeRGBColor) {
+        const hx = pdfOpColorToHex6('rgb', args);
+        if (hx) strokeColor = hx;
+      } else if (fn === OPS.setStrokeGray) {
+        const hx = pdfOpColorToHex6('gray', args);
+        if (hx) strokeColor = hx;
+      } else if (fn === OPS.setStrokeCMYKColor) {
+        const hx = pdfOpColorToHex6('cmyk', args);
+        if (hx) strokeColor = hx;
       } else if (fn === OPS.paintFormXObjectBegin) {
-        ctmStack.push([...ctm]);
+        gsStack.push({ ctm: [...ctm], fill: fillColor, stroke: strokeColor, lineW });
         if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length >= 6) {
           ctm = Util.transform(ctm, args[0] as number[]);
         }
       } else if (fn === OPS.paintFormXObjectEnd) {
-        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+        const prev = gsStack.pop();
+        if (prev) {
+          ctm = prev.ctm;
+          fillColor = prev.fill;
+          strokeColor = prev.stroke;
+          lineW = prev.lineW;
+        } else {
+          ctm = [1, 0, 0, 1, 0, 0];
+        }
       } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
         const paintOp = args[0] as number;
         const isStroked =
@@ -986,8 +1111,13 @@ export async function extractPdfPageGridAndSpans(
           paintOp === OPS.closeStroke ||
           paintOp === OPS.fillStroke ||
           paintOp === OPS.eoFillStroke;
+        const isFilled =
+          paintOp === OPS.fill ||
+          paintOp === OPS.eoFill ||
+          paintOp === OPS.fillStroke ||
+          paintOp === OPS.eoFillStroke;
         const buffers = args[1] as ArrayLike<number>[] | undefined;
-        if (!isStroked || !Array.isArray(buffers)) continue;
+        if ((!isStroked && !isFilled) || !Array.isArray(buffers)) continue;
 
         const m = Util.transform(vp.transform, ctm);
         const txPt = (x: number, y: number): [number, number] => [
@@ -995,12 +1125,28 @@ export async function extractPdfPageGridAndSpans(
           m[1] * x + m[3] * y + m[5],
         ];
 
+        const effStrokeW = Math.max(0.4, Math.min(4, lineW * Math.max(0.5, Math.hypot(m[0], m[1]))));
+
         for (const buf of buffers) {
           let idx = 0;
           let curX = 0;
           let curY = 0;
           let startX = 0;
           let startY = 0;
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          let ptsCount = 0;
+          let closedSub = false;
+          const recordPt = (px: number, py: number) => {
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+            ptsCount += 1;
+          };
+
           while (idx < buf.length) {
             const cmd = buf[idx++];
             if (cmd === 0) {
@@ -1008,22 +1154,72 @@ export async function extractPdfPageGridAndSpans(
               idx += 2;
               curX = startX = px;
               curY = startY = py;
+              recordPt(px, py);
             } else if (cmd === 1) {
               const [px, py] = txPt(buf[idx], buf[idx + 1]);
               idx += 2;
-              pushSegment(curX, curY, px, py);
+              if (isStroked) pushSegment(curX, curY, px, py, strokeColor, effStrokeW);
               curX = px;
               curY = py;
+              recordPt(px, py);
             } else if (cmd === 2) {
               idx += 6;
             } else if (cmd === 3) {
               idx += 4;
             } else if (cmd === 4) {
-              pushSegment(curX, curY, startX, startY);
+              if (isStroked) pushSegment(curX, curY, startX, startY, strokeColor, effStrokeW);
               curX = startX;
               curY = startY;
+              closedSub = true;
             } else {
               break;
+            }
+          }
+
+          if (ptsCount >= 3 && Number.isFinite(minX) && Number.isFinite(maxX)) {
+            const rw = maxX - minX;
+            const rh = maxY - minY;
+            // Detect outer page frame border (e.g. crisp rectangle framing the whole form)
+            if (
+              isStroked &&
+              closedSub &&
+              !isNearWhiteHex6(strokeColor) &&
+              rw >= dispW * 0.78 &&
+              rh >= dispH * 0.65 &&
+              rw <= dispW * 0.995 &&
+              rh <= dispH * 0.995
+            ) {
+              const area = rw * rh;
+              const prevArea = outerFrame
+                ? (outerFrame.right - outerFrame.left) * dispW * (outerFrame.bottom - outerFrame.top) * dispH
+                : 0;
+              if (area > prevArea) {
+                outerFrame = {
+                  left: Math.max(0, minX / dispW),
+                  top: Math.max(0, minY / dispH),
+                  right: Math.min(1, maxX / dispW),
+                  bottom: Math.min(1, maxY / dispH),
+                  color: strokeColor,
+                  thickness: effStrokeW,
+                };
+              }
+            }
+
+            if (isFilled && !isNearWhiteHex6(fillColor)) {
+              // Thin filled rectangles are how Crystal/SSRS/wkhtmltopdf/iText draw crisp table borders!
+              if (rh <= 2.6 && rw >= 18) {
+                pushSegment(minX, (minY + maxY) / 2, maxX, (minY + maxY) / 2, fillColor, Math.max(0.5, rh));
+              } else if (rw <= 2.6 && rh >= 12) {
+                pushSegment((minX + maxX) / 2, minY, (minX + maxX) / 2, maxY, fillColor, Math.max(0.5, rw));
+              } else if (rw >= 12 && rh >= 8 && !(rw > dispW * 0.9 && rh > dispH * 0.88)) {
+                fillRects.push({
+                  x: Math.max(0, minX / dispW),
+                  y: Math.max(0, minY / dispH),
+                  w: Math.min(1, rw / dispW),
+                  h: Math.min(1, rh / dispH),
+                  color: fillColor,
+                });
+              }
             }
           }
         }
@@ -1033,7 +1229,7 @@ export async function extractPdfPageGridAndSpans(
     // Continue with spans even if operator list fails
   }
 
-  // Extract tight unmerged text spans (do NOT glue adjacent table columns together!)
+  // Extract tight unmerged text spans (splitting on column gaps AND style changes like Bold vs Regular!)
   const content = await pdfPage.getTextContent();
   const styles = (content.styles || {}) as Record<string, { fontFamily?: string }>;
   interface RawAtom {
@@ -1044,7 +1240,9 @@ export async function extractPdfPageGridAndSpans(
     h: number;
     baselineY: number;
     fontSize: number;
-    fontName: string;
+    family: FontFamilyKey;
+    bold: boolean;
+    italic: boolean;
   }
   const atoms: RawAtom[] = [];
   for (const item of content.items) {
@@ -1058,14 +1256,21 @@ export async function extractPdfPageGridAndSpans(
     const y = baselineY - fontSize * 0.86;
     const styleObj = styles[item.fontName];
     let realFontName = '';
+    let objBold = false;
+    let objItalic = false;
     try {
       const obj = pdfPage.commonObjs.has(item.fontName)
-        ? (pdfPage.commonObjs.get(item.fontName) as { name?: string } | undefined)
+        ? (pdfPage.commonObjs.get(item.fontName) as { name?: string; loadedName?: string; bold?: boolean; italic?: boolean; black?: boolean } | undefined)
         : undefined;
-      if (obj?.name) realFontName = obj.name;
+      if (obj) {
+        realFontName = `${obj.name || ''} ${obj.loadedName || ''}`;
+        objBold = Boolean(obj.bold || obj.black);
+        objItalic = Boolean(obj.italic);
+      }
     } catch {
       // Ignore
     }
+    const st = mapPdfFontStyle(`${realFontName} ${item.fontName || ''} ${styleObj?.fontFamily || ''}`);
     atoms.push({
       str: item.str,
       x,
@@ -1074,7 +1279,9 @@ export async function extractPdfPageGridAndSpans(
       h,
       baselineY,
       fontSize,
-      fontName: `${realFontName} ${item.fontName || ''} ${styleObj?.fontFamily || ''}`,
+      family: st.family,
+      bold: objBold || st.bold,
+      italic: objItalic || st.italic,
     });
   }
 
@@ -1084,7 +1291,7 @@ export async function extractPdfPageGridAndSpans(
     return a.x - b.x;
   });
 
-  // Merge ONLY true word/intra-phrase fragments (tight gap <= 0.72 * fontSize)
+  // Merge ONLY true word/intra-phrase fragments sharing the SAME style (never merge Bold + Regular!)
   const merged: RawAtom[][] = [];
   for (const a of atoms) {
     const cur = merged[merged.length - 1];
@@ -1095,7 +1302,11 @@ export async function extractPdfPageGridAndSpans(
     const last = cur[cur.length - 1];
     const sameLine = Math.abs(a.baselineY - last.baselineY) <= Math.min(a.fontSize, last.fontSize) * 0.42;
     const gap = a.x - (last.x + last.w);
-    const sameStyle = Math.abs(a.fontSize - last.fontSize) <= 1.8;
+    const sameStyle =
+      Math.abs(a.fontSize - last.fontSize) <= 1.2 &&
+      a.bold === last.bold &&
+      a.italic === last.italic &&
+      a.family === last.family;
     // Never merge across a vertical grid border line!
     const crossesVLine =
       sameLine &&
@@ -1107,10 +1318,29 @@ export async function extractPdfPageGridAndSpans(
           vl.end * dispH >= a.baselineY - a.fontSize
       );
 
-    if (sameLine && sameStyle && !crossesVLine && gap >= -a.fontSize * 0.45 && gap <= a.fontSize * 0.85) {
+    if (sameLine && sameStyle && !crossesVLine && gap >= -a.fontSize * 0.45 && gap <= a.fontSize * 0.65) {
       cur.push(a);
     } else {
       merged.push([a]);
+    }
+  }
+
+  // Render a lightweight 1x canvas to sample exact real PDF ink colors for every span (RGB, CMYK, Spot, etc.)
+  let colorCanvas: HTMLCanvasElement | null = null;
+  if (typeof document !== 'undefined') {
+    try {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(dispW));
+      c.height = Math.max(1, Math.round(dispH));
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        await pdfPage.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
+        colorCanvas = c;
+      }
+    } catch {
+      colorCanvas = null;
     }
   }
 
@@ -1131,23 +1361,33 @@ export async function extractPdfPageGridAndSpans(
     const maxX = Math.max(...grp.map((g) => g.x + g.w));
     const minY = Math.min(...grp.map((g) => g.y));
     const maxY = Math.max(...grp.map((g) => g.y + g.h));
-    const st = mapPdfFontStyle(grp[0].fontName);
+    const nx = Math.max(0, minX / dispW);
+    const ny = Math.max(0, minY / dispH);
+    const nw = Math.min(1, (maxX - minX) / dispW);
+    const nh = Math.min(1, (maxY - minY) / dispH);
+    let color = '#111827';
+    if (colorCanvas) {
+      const sampled = sampleCanvasTextColors(colorCanvas, nx, ny, nw, nh);
+      if (sampled.fgColor && /^#[0-9a-f]{6}$/i.test(sampled.fgColor)) {
+        color = sampled.fgColor.toLowerCase();
+      }
+    }
     return {
       text: text.trim(),
-      x: Math.max(0, minX / dispW),
-      y: Math.max(0, minY / dispH),
-      w: Math.min(1, (maxX - minX) / dispW),
-      h: Math.min(1, (maxY - minY) / dispH),
+      x: nx,
+      y: ny,
+      w: nw,
+      h: nh,
       baselineY: grp[0].baselineY / dispH,
       fontSize: Math.round((grp.reduce((s, g) => s + g.fontSize, 0) / grp.length) * 10) / 10,
-      fontFamily: st.family,
-      bold: st.bold,
-      italic: st.italic,
-      color: '#111827',
+      fontFamily: grp[0].family,
+      bold: grp[0].bold,
+      italic: grp[0].italic,
+      color,
     };
   });
 
-  return { hLines, vLines, spans };
+  return { hLines, vLines, fillRects, outerFrame, spans };
 }
 
 /**

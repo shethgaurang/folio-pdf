@@ -283,7 +283,7 @@ export function ConverterView({
                   <span className="badge badge-info">Editable</span>
                 </div>
                 <h3>Word (.docx) — Editable + Logos</h3>
-                <p>Extracts embedded logos, photos, editor signatures, headings, bold/italic, colors &amp; real Word tables into an editable `.docx`.</p>
+                <p>Rebuilds exact PDF page size, outer borders, fixed-width tables, merged cells, shading, mixed bold/regular fonts, colors &amp; deduplicated logos.</p>
                 <span className="card-cta"><Download size={13} /> Download Editable .docx</span>
               </button>
 
@@ -297,7 +297,7 @@ export function ConverterView({
                   <span className="badge badge-success">Exact Format</span>
                 </div>
                 <h3>Word (.docx) — Exact Visual Layout</h3>
-                <p>Preserves 100% of vector logos, colored banners, borders, tables, stamps &amp; exact spacing pixel-for-pixel inside Word.</p>
+                <p>2.5× print-grade pixel-for-pixel replica preserving 100% of vector curves, logos, colored banners, borders, stamps &amp; exact spacing inside Word.</p>
                 <span className="card-cta"><Download size={13} /> Download Exact .docx</span>
               </button>
             </div>
@@ -336,7 +336,7 @@ export function ConverterView({
           <div className="info-note">
             <Info size={15} />
             <span>
-              *Local browser conversions (`.doc`, `.xlsx`, `.csv`, `.html`, `.txt`) use text &amp; table extraction (plus OCR text if available). PowerPoint (`.pptx`) slide export and complex layout preservation require an external server engine.
+              *All conversions run 100% locally in your browser. Editable `.docx` reconstructs native text, logos &amp; fixed-width tables (for complex vector graphics or guaranteed 100% identical appearance, use <strong>Exact Visual Layout</strong>). PowerPoint (`.pptx`) slide export requires an external server engine.
             </span>
           </div>
         </div>

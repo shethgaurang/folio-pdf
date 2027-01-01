@@ -247,11 +247,28 @@ function clusterCoords(vals: number[], tol = 0.008): number[] {
 }
 
 /**
+ * Normalize fractional widths into integer DXA twips summing EXACTLY to totalDxa.
+ */
+function toDxaWidths(fracs: number[], totalDxa: number): number[] {
+  const safe = fracs.map((f) => Math.max(0.01, f));
+  const sum = safe.reduce((a, b) => a + b, 0);
+  const raw = safe.map((f) => Math.max(120, Math.round((f / sum) * totalDxa)));
+  const diff = totalDxa - raw.reduce((a, b) => a + b, 0);
+  if (raw.length > 0 && diff !== 0) {
+    const maxIdx = raw.reduce((best, val, idx) => (val > raw[best] ? idx : best), 0);
+    raw[maxIdx] = Math.max(120, raw[maxIdx] + diff);
+  }
+  return raw;
+}
+
+/**
  * Generate a REAL native Microsoft Word (.docx) file from PDF pages with:
+ * - Exact per-page size, orientation & margins (portrait/landscape mixed PDFs preserved!)
+ * - Outer page border frame matching boxed forms & templates
  * - Deduplicated embedded PDF logos, photos & editor signatures (zero duplicate logos!)
- * - Real vector table grid detection (exact column boundaries, widths, multi-line headers, empty cells!)
- * - Borderless unshaded layout tables for side-by-side letterhead logos & metadata pairs
- * - Crisp Arial / Times New Roman / Courier New styling & page breaks
+ * - Exact FIXED-layout Word tables in DXA twips (real borders, columnSpan merges, cell shading & row heights!)
+ * - Mixed bold/regular/italic runs & real sampled PDF ink colors inside every line & cell
+ * - Borderless FIXED-layout rows for side-by-side letterhead logos & metadata pairs
  */
 export async function pdfPagesToRealDocxBlob(
   title: string,
@@ -264,12 +281,18 @@ export async function pdfPagesToRealDocxBlob(
     BorderStyle,
     Document,
     HeadingLevel,
+    HeightRule,
     ImageRun,
+    LineRuleType,
     Packer,
-    PageBreak,
+    PageBorderDisplay,
+    PageBorderOffsetFrom,
+    PageBorderZOrder,
     Paragraph,
+    ShadingType,
     Table,
     TableCell,
+    TableLayoutType,
     TableRow,
     TextRun,
     VerticalAlign,
@@ -278,45 +301,146 @@ export async function pdfPagesToRealDocxBlob(
   const { extractPdfPageGridAndSpans, extractPdfPageImages } = await import('./pdfEngine');
   const { getDisplayDimensions } = await import('./helpers');
 
-  const noBorder = {
-    top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
-    bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
-    left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
-    right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
-  };
-  const pdfBorder = {
-    top: { style: BorderStyle.SINGLE, size: 6, color: '1F2937' },
-    bottom: { style: BorderStyle.SINGLE, size: 6, color: '1F2937' },
-    left: { style: BorderStyle.SINGLE, size: 6, color: '1F2937' },
-    right: { style: BorderStyle.SINGLE, size: 6, color: '1F2937' },
-  };
+  const noneBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+  const noBorder = { top: noneBorder, bottom: noneBorder, left: noneBorder, right: noneBorder };
+  const makeLineBorder = (color = '1F2937', thicknessPt = 0.75) => ({
+    style: BorderStyle.SINGLE,
+    size: Math.max(4, Math.min(24, Math.round(thicknessPt * 8))),
+    color: color.replace('#', '').toUpperCase().slice(0, 6) || '1F2937',
+  });
 
   type DocChild = InstanceType<typeof Paragraph> | InstanceType<typeof Table>;
-  const children: DocChild[] = [];
+  type SectionProps = {
+    properties: {
+      page: {
+        size: { width: number; height: number };
+        margin: { top: number; right: number; bottom: number; left: number };
+        borders?: {
+          pageBorders: {
+            display: (typeof PageBorderDisplay)[keyof typeof PageBorderDisplay];
+            offsetFrom: (typeof PageBorderOffsetFrom)[keyof typeof PageBorderOffsetFrom];
+            zOrder: (typeof PageBorderZOrder)[keyof typeof PageBorderZOrder];
+          };
+          pageBorderTop: ReturnType<typeof makeLineBorder> & { space: number };
+          pageBorderBottom: ReturnType<typeof makeLineBorder> & { space: number };
+          pageBorderLeft: ReturnType<typeof makeLineBorder> & { space: number };
+          pageBorderRight: ReturnType<typeof makeLineBorder> & { space: number };
+        };
+      };
+    };
+    children: DocChild[];
+  };
 
   const wordFontFor = (fam: string) =>
     fam === 'TimesRoman' ? 'Times New Roman' : fam === 'Courier' ? 'Courier New' : 'Arial';
 
+  const hex6NoHash = (hex: string, fallback = '111827') => {
+    const c = (hex || '').replace('#', '').trim();
+    return /^[0-9a-f]{6}$/i.test(c) ? c.toUpperCase() : fallback;
+  };
+
+  const sections: SectionProps[] = [];
+
   for (let pIdx = 0; pIdx < pages.length; pIdx += 1) {
     const page = pages[pIdx];
-    if (pIdx > 0) {
-      children.push(new Paragraph({ children: [new PageBreak()] }));
-    }
-
+    const children: DocChild[] = [];
     const disp = getDisplayDimensions(page);
-    const isLandscape = disp.width > disp.height;
-    // Usable content width inside 0.5in margins (1 inch = 96px)
-    const contentWidthPx = isLandscape ? 920 : 680;
-    const contentHeightPx = Math.round((contentWidthPx * disp.height) / Math.max(disp.width, 1));
+    const pageWidthTwips = Math.round(disp.width * 20);
+    const pageHeightTwips = Math.round(disp.height * 20);
 
-    const [{ hLines, vLines, spans }, images] = await Promise.all([
-      extractPdfPageGridAndSpans(page, sources).catch(() => ({ hLines: [], vLines: [], spans: [] })),
+    const [grid, images] = await Promise.all([
+      extractPdfPageGridAndSpans(page, sources).catch(() => ({
+        hLines: [],
+        vLines: [],
+        fillRects: [],
+        outerFrame: null,
+        spans: [],
+      })),
       extractPdfPageImages(page, sources).catch(() => []),
     ]);
 
+    const { hLines, vLines, fillRects, outerFrame, spans } = grid;
+
+    // Derive crisp margins matching actual PDF content / outer frame
+    const allMinX = Math.min(
+      outerFrame ? outerFrame.left : 1,
+      ...spans.map((s) => s.x),
+      ...images.map((im) => im.x)
+    );
+    const allMaxX = Math.max(
+      outerFrame ? outerFrame.right : 0,
+      ...spans.map((s) => s.x + s.w),
+      ...images.map((im) => im.x + im.w)
+    );
+    const allMinY = Math.min(
+      outerFrame ? outerFrame.top : 1,
+      ...spans.map((s) => s.y),
+      ...images.map((im) => im.y)
+    );
+    const allMaxY = Math.max(
+      outerFrame ? outerFrame.bottom : 0,
+      ...spans.map((s) => s.y + s.h),
+      ...images.map((im) => im.y + im.h)
+    );
+
+    const clampMargin = (valTwips: number, fallback: number, minT: number, maxT: number) =>
+      Number.isFinite(valTwips) && valTwips >= 0 ? Math.max(minT, Math.min(maxT, Math.round(valTwips))) : fallback;
+
+    const padInsideFrame = outerFrame ? 110 : 0;
+    const marginLeftTwips = clampMargin(
+      allMinX < 1 ? allMinX * pageWidthTwips + (outerFrame ? padInsideFrame : 0) : 540,
+      540,
+      260,
+      860
+    );
+    const marginRightTwips = clampMargin(
+      allMaxX > 0 ? (1 - allMaxX) * pageWidthTwips + (outerFrame ? padInsideFrame : 0) : 540,
+      540,
+      260,
+      860
+    );
+    const marginTopTwips = clampMargin(
+      allMinY < 1 ? allMinY * pageHeightTwips + (outerFrame ? padInsideFrame : 0) : 480,
+      480,
+      240,
+      780
+    );
+    const marginBottomTwips = clampMargin(
+      allMaxY > 0 ? (1 - allMaxY) * pageHeightTwips + (outerFrame ? padInsideFrame : 0) : 480,
+      480,
+      240,
+      780
+    );
+
+    const contentWidthTwips = Math.max(2400, pageWidthTwips - marginLeftTwips - marginRightTwips);
+    const contentWidthPx = Math.round(contentWidthTwips / 15);
+    const contentHeightPx = Math.round((pageHeightTwips - marginTopTwips - marginBottomTwips) / 15);
+
+    const buildPageBorderProps = () => {
+      if (!outerFrame) return undefined;
+      const b = makeLineBorder(outerFrame.color, outerFrame.thickness);
+      const spLeft = Math.min(31, Math.max(4, Math.round(outerFrame.left * disp.width)));
+      const spRight = Math.min(31, Math.max(4, Math.round((1 - outerFrame.right) * disp.width)));
+      const spTop = Math.min(31, Math.max(4, Math.round(outerFrame.top * disp.height)));
+      const spBottom = Math.min(31, Math.max(4, Math.round((1 - outerFrame.bottom) * disp.height)));
+      return {
+        pageBorders: {
+          display: PageBorderDisplay.ALL_PAGES,
+          offsetFrom: PageBorderOffsetFrom.PAGE,
+          zOrder: PageBorderZOrder.BACK,
+        },
+        pageBorderTop: { ...b, space: spTop },
+        pageBorderBottom: { ...b, space: spBottom },
+        pageBorderLeft: { ...b, space: spLeft },
+        pageBorderRight: { ...b, space: spRight },
+      };
+    };
+
     const buildImageRun = (img: (typeof images)[number], maxW?: number) => {
       const naturalRatio = img.pixelW / Math.max(img.pixelH, 1);
-      let targetW = Math.max(18, Math.round(img.w * contentWidthPx));
+      // Scale relative to exact page width (disp.width / 72 * 96 px) so logos match PDF physical size
+      const pagePxW = (disp.width / 72) * 96;
+      let targetW = Math.max(18, Math.round(img.w * pagePxW));
       let targetH = Math.max(12, Math.round(targetW / Math.max(naturalRatio, 0.08)));
       const limitW = maxW ?? contentWidthPx;
       if (targetW > limitW) {
@@ -336,6 +460,40 @@ export async function pdfPagesToRealDocxBlob(
       });
     };
 
+    const buildRuns = (lineSpans: typeof spans, forceBold = false, maxSizeHalfPt = 64) => {
+      const sorted = [...lineSpans].sort((a, b) => a.x - b.x);
+      return sorted.map((sp, idx) => {
+        let prefix = '';
+        if (idx > 0) {
+          const prev = sorted[idx - 1];
+          const gapPx = (sp.x - (prev.x + prev.w)) * disp.width;
+          if (gapPx > sp.fontSize * 0.16 && !prev.text.endsWith(' ') && !sp.text.startsWith(' ')) {
+            prefix = gapPx > sp.fontSize * 1.4 ? '  ' : ' ';
+          }
+        }
+        return new TextRun({
+          text: `${prefix}${sp.text}`,
+          bold: forceBold || sp.bold,
+          italics: sp.italic,
+          font: wordFontFor(sp.fontFamily),
+          size: Math.max(12, Math.min(maxSizeHalfPt, Math.round(sp.fontSize * 2))),
+          color: hex6NoHash(sp.color),
+        });
+      });
+    };
+
+    const findFillAt = (x0: number, y0: number, x1: number, y1: number): string | null => {
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      for (let k = fillRects.length - 1; k >= 0; k -= 1) {
+        const r = fillRects[k];
+        if (cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h) {
+          return hex6NoHash(r.color, 'FFFFFF');
+        }
+      }
+      return null;
+    };
+
     const ocrText = ocrResults[page.id]?.text?.trim();
 
     if (spans.length === 0) {
@@ -343,7 +501,7 @@ export async function pdfPagesToRealDocxBlob(
         children.push(
           new Paragraph({
             alignment: img.x > 0.3 && img.x + img.w < 0.72 ? AlignmentType.CENTER : AlignmentType.LEFT,
-            spacing: { after: 100 },
+            spacing: { after: 80 },
             children: [buildImageRun(img)],
           })
         );
@@ -352,16 +510,55 @@ export async function pdfPagesToRealDocxBlob(
         for (const line of ocrText.split('\n')) {
           children.push(
             new Paragraph({
-              spacing: { after: line.trim() ? 80 : 120 },
+              spacing: { after: line.trim() ? 60 : 100 },
               children: [new TextRun({ text: line.trim(), font: 'Arial', size: 20 })],
             })
           );
         }
       }
+      sections.push({
+        properties: {
+          page: {
+            size: { width: pageWidthTwips, height: pageHeightTwips },
+            margin: { top: marginTopTwips, right: marginRightTwips, bottom: marginBottomTwips, left: marginLeftTwips },
+            borders: buildPageBorderProps(),
+          },
+        },
+        children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun('')] })],
+      });
       continue;
     }
 
-    // 1. Detect real bordered table regions from actual PDF horizontal & vertical grid lines!
+    // Filter out outer page frame lines so they don't act as phantom internal table borders
+    const isOuterEdge = (val: number, edge: number | undefined) =>
+      edge !== undefined && Math.abs(val - edge) < 0.008;
+    const innerHLines = outerFrame
+      ? hLines.filter((h) => !isOuterEdge(h.pos, outerFrame.top) && !isOuterEdge(h.pos, outerFrame.bottom))
+      : hLines;
+    const innerVLines = vLines.filter((vl) => vl.end - vl.start >= 0.016);
+
+    const findHBorder = (yPos: number, x0: number, x1: number) => {
+      const span = Math.max(0.01, x1 - x0);
+      return innerHLines.find(
+        (h) =>
+          Math.abs(h.pos - yPos) <= 0.008 &&
+          Math.min(h.end, x1) - Math.max(h.start, x0) >= span * 0.45
+      ) || hLines.find(
+        (h) =>
+          Math.abs(h.pos - yPos) <= 0.008 &&
+          Math.min(h.end, x1) - Math.max(h.start, x0) >= span * 0.45
+      );
+    };
+    const findVBorder = (xPos: number, y0: number, y1: number) => {
+      const span = Math.max(0.008, y1 - y0);
+      return vLines.find(
+        (v) =>
+          Math.abs(v.pos - xPos) <= 0.009 &&
+          Math.min(v.end, y1) - Math.max(v.start, y0) >= span * 0.5
+      );
+    };
+
+    // 1. Detect real bordered table regions from actual PDF horizontal & vertical grid lines
     interface GridTable {
       top: number;
       bottom: number;
@@ -372,44 +569,47 @@ export async function pdfPagesToRealDocxBlob(
     const tables: GridTable[] = [];
     const consumedSpanIdx = new Set<number>();
 
-    // Find vertical lines that look like internal table column dividers (skip page-outer border lines alone)
-    const tableVLines = vLines.filter((vl) => vl.end - vl.start >= 0.02);
-    // Group overlapping Y intervals of horizontal lines that have >= 2 internal vertical dividers crossing them
-    const longHLines = hLines.filter((hl) => hl.end - hl.start >= 0.25);
+    const longHLines = innerHLines.filter((hl) => hl.end - hl.start >= 0.22);
     const yClusters = clusterCoords(longHLines.map((h) => h.pos), 0.008);
 
-    // Find contiguous bands of Y-rows sharing interior vertical dividers
-    if (yClusters.length >= 2 && tableVLines.length >= 3) {
+    if (yClusters.length >= 2 && innerVLines.length >= 3) {
       let i = 0;
       while (i < yClusters.length - 1) {
         const y0 = yClusters[i];
         const y1 = yClusters[i + 1];
-        // Count how many distinct vertical lines span across [y0, y1]
-        const crossingVs = tableVLines.filter(
-          (vl) => vl.start <= y0 + 0.01 && vl.end >= y1 - 0.01
-        );
+        const crossingVs = innerVLines.filter((vl) => vl.start <= y0 + 0.012 && vl.end >= y1 - 0.012);
         const xs = clusterCoords(crossingVs.map((v) => v.pos), 0.01);
 
-        if (xs.length >= 3) {
-          // Extend table downward across consecutive rows that share the SAME column structure!
+        if (xs.length >= 3 && y1 - y0 < 0.25) {
+          // Extend table downward across consecutive rows sharing outer X bounds (allowing merged cols!)
+          const tableLeft = xs[0];
+          const tableRight = xs[xs.length - 1];
+          const allXPositions = [...xs];
           const rowBounds: number[] = [y0, y1];
           let j = i + 1;
           while (j < yClusters.length - 1) {
             const ny0 = yClusters[j];
             const ny1 = yClusters[j + 1];
-            const nCross = tableVLines.filter(
-              (vl) => vl.start <= ny0 + 0.01 && vl.end >= ny1 - 0.01
+            const nCross = innerVLines.filter(
+              (vl) =>
+                vl.start <= ny0 + 0.012 &&
+                vl.end >= ny1 - 0.012 &&
+                vl.pos >= tableLeft - 0.015 &&
+                vl.pos <= tableRight + 0.015
             );
-            const nxs = clusterCoords(nCross.map((v) => v.pos), 0.01);
-            // Same grid if column count matches closely and height is row-like (< 0.22 of page)
-            if (nxs.length >= 3 && Math.abs(nxs.length - xs.length) <= 1 && ny1 - ny0 < 0.22) {
+            const hasOuter =
+              nCross.some((v) => Math.abs(v.pos - tableLeft) <= 0.015) &&
+              nCross.some((v) => Math.abs(v.pos - tableRight) <= 0.015);
+            if (hasOuter && nCross.length >= 2 && ny1 - ny0 < 0.24) {
               rowBounds.push(ny1);
+              allXPositions.push(...nCross.map((v) => v.pos));
               j += 1;
             } else {
               break;
             }
           }
 
+          const colBounds = clusterCoords(allXPositions, 0.01);
           const top = rowBounds[0];
           const bottom = rowBounds[rowBounds.length - 1];
           const spanIds = new Set<number>();
@@ -417,14 +617,19 @@ export async function pdfPagesToRealDocxBlob(
             if (consumedSpanIdx.has(idx)) return;
             const cy = sp.y + sp.h / 2;
             const cx = sp.x + sp.w / 2;
-            if (cy >= top - 0.004 && cy <= bottom + 0.004 && cx >= xs[0] - 0.005 && cx <= xs[xs.length - 1] + 0.005) {
+            if (
+              cy >= top - 0.004 &&
+              cy <= bottom + 0.004 &&
+              cx >= colBounds[0] - 0.006 &&
+              cx <= colBounds[colBounds.length - 1] + 0.006
+            ) {
               spanIds.add(idx);
               consumedSpanIdx.add(idx);
             }
           });
 
-          if (spanIds.size > 0) {
-            tables.push({ top, bottom, rowBounds, colBounds: xs, spanIds });
+          if (spanIds.size > 0 && colBounds.length >= 3) {
+            tables.push({ top, bottom, rowBounds, colBounds, spanIds });
           }
           i = j;
         } else {
@@ -436,9 +641,8 @@ export async function pdfPagesToRealDocxBlob(
     const sizes = spans.map((s) => s.fontSize).sort((a, b) => a - b);
     const medianSize = sizes[Math.floor(sizes.length / 2)] || 10;
 
-    // 2. Build unified vertical render items: standalone tables, images, and non-table text rows
     type FlowItem =
-      | { kind: 'table'; y: number; table: GridTable }
+      | { kind: 'table'; y: number; bottom: number; table: GridTable }
       | { kind: 'row'; y: number; bottom: number; spans: typeof spans };
 
     const freeSpans = spans.filter((_, idx) => !consumedSpanIdx.has(idx));
@@ -458,7 +662,7 @@ export async function pdfPagesToRealDocxBlob(
     }
 
     const flow: FlowItem[] = [
-      ...tables.map((t): FlowItem => ({ kind: 'table', y: t.top, table: t })),
+      ...tables.map((t): FlowItem => ({ kind: 'table', y: t.top, bottom: t.bottom, table: t })),
       ...freeRows.map((row): FlowItem => ({
         kind: 'row',
         y: Math.min(...row.map((s) => s.y)),
@@ -468,6 +672,13 @@ export async function pdfPagesToRealDocxBlob(
     ].sort((a, b) => a.y - b.y);
 
     const usedImgIds = new Set<string>();
+    let prevBottomY = allMinY < 1 ? allMinY : 0;
+
+    const gapBeforeTwips = (targetY: number, maxTwips = 360) => {
+      const gap = Math.max(0, targetY - prevBottomY) * disp.height * 20;
+      return Math.min(maxTwips, Math.round(gap * 0.72));
+    };
+
     const flushImagesAbove = (maxY: number) => {
       const due = images
         .filter((im) => !usedImgIds.has(im.id) && im.y < maxY)
@@ -479,40 +690,50 @@ export async function pdfPagesToRealDocxBlob(
         children.push(
           new Paragraph({
             alignment: align,
-            spacing: { after: 80 },
+            spacing: { before: gapBeforeTwips(im.y, 180), after: 40 },
             children: [buildImageRun(im)],
           })
         );
+        prevBottomY = Math.max(prevBottomY, im.y + im.h);
       }
     };
 
     const renderGridTable = (gt: GridTable) => {
       const { rowBounds, colBounds, spanIds } = gt;
       const numCols = colBounds.length - 1;
-      const totalSpanW = Math.max(colBounds[colBounds.length - 1] - colBounds[0], 0.01);
-      const colWidthsPct = Array.from({ length: numCols }, (_, c) =>
-        Math.max(4, Math.round(((colBounds[c + 1] - colBounds[c]) / totalSpanW) * 100))
+      const colWidthsDxa = toDxaWidths(
+        Array.from({ length: numCols }, (_, c) => colBounds[c + 1] - colBounds[c]),
+        contentWidthTwips
       );
 
       const tblRows: InstanceType<typeof TableRow>[] = [];
       for (let r = 0; r < rowBounds.length - 1; r += 1) {
         const ry0 = rowBounds[r];
         const ry1 = rowBounds[r + 1];
+        const rowH = Math.max(180, Math.round((ry1 - ry0) * disp.height * 20));
         const cells: InstanceType<typeof TableCell>[] = [];
 
-        for (let c = 0; c < numCols; c += 1) {
+        let c = 0;
+        while (c < numCols) {
+          // Detect horizontal columnSpan merges when NO vertical divider exists between col c and c+1
+          let cEnd = c + 1;
+          while (cEnd < numCols && !findVBorder(colBounds[cEnd], ry0, ry1)) {
+            cEnd += 1;
+          }
+          const spanCols = cEnd - c;
           const cx0 = colBounds[c];
-          const cx1 = colBounds[c + 1];
+          const cx1 = colBounds[cEnd];
+          const cellDxa = colWidthsDxa.slice(c, cEnd).reduce((s, v) => s + v, 0);
+
           const cellSpans = Array.from(spanIds)
             .map((id) => spans[id])
             .filter((sp) => {
               const scx = sp.x + sp.w / 2;
               const scy = sp.y + sp.h / 2;
-              return scx >= cx0 - 0.005 && scx <= cx1 + 0.005 && scy >= ry0 - 0.004 && scy <= ry1 + 0.004;
+              return scx >= cx0 - 0.006 && scx <= cx1 + 0.006 && scy >= ry0 - 0.004 && scy <= ry1 + 0.004;
             })
             .sort((a, b) => (Math.abs(a.baselineY - b.baselineY) > 0.008 ? a.baselineY - b.baselineY : a.x - b.x));
 
-          // Group spans inside the cell by visual line so multi-line headers stay stacked cleanly!
           const cellLines: (typeof cellSpans)[] = [];
           for (const sp of cellSpans) {
             const last = cellLines[cellLines.length - 1];
@@ -520,51 +741,83 @@ export async function pdfPagesToRealDocxBlob(
             else cellLines.push([sp]);
           }
 
+          const topB = findHBorder(ry0, cx0, cx1);
+          const botB = findHBorder(ry1, cx0, cx1);
+          const leftB = findVBorder(cx0, ry0, ry1);
+          const rightB = findVBorder(cx1, ry0, ry1);
+          const fillHex = findFillAt(cx0, ry0, cx1, ry1);
+
+          const cellW = Math.max(0.01, cx1 - cx0);
           const cellCenter = (cx0 + cx1) / 2;
-          const isCentered =
-            cellSpans.length > 0 &&
-            Math.abs(cellSpans[0].x + cellSpans[0].w / 2 - cellCenter) < (cx1 - cx0) * 0.22;
+          let cellAlign: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT;
+          if (cellSpans.length > 0 && cellLines.length > 0) {
+            const firstLine = cellLines[0];
+            const lMin = Math.min(...firstLine.map((s) => s.x));
+            const lMax = Math.max(...firstLine.map((s) => s.x + s.w));
+            const lCenter = (lMin + lMax) / 2;
+            const leftPad = lMin - cx0;
+            const rightPad = cx1 - lMax;
+            if (leftPad > cellW * 0.06 && rightPad > cellW * 0.06 && Math.abs(lCenter - cellCenter) < cellW * 0.14) {
+              cellAlign = AlignmentType.CENTER;
+            } else if (rightPad < cellW * 0.06 && leftPad > cellW * 0.25) {
+              cellAlign = AlignmentType.RIGHT;
+            }
+          }
 
           cells.push(
             new TableCell({
-              width: { size: colWidthsPct[c], type: WidthType.PERCENTAGE },
-              borders: pdfBorder,
+              columnSpan: spanCols > 1 ? spanCols : undefined,
+              width: { size: cellDxa, type: WidthType.DXA },
+              borders: {
+                top: topB ? makeLineBorder(topB.color, topB.thickness) : noneBorder,
+                bottom: botB ? makeLineBorder(botB.color, botB.thickness) : noneBorder,
+                left: leftB ? makeLineBorder(leftB.color, leftB.thickness) : noneBorder,
+                right: rightB ? makeLineBorder(rightB.color, rightB.thickness) : noneBorder,
+              },
+              shading: fillHex ? { type: ShadingType.CLEAR, color: 'auto', fill: fillHex } : undefined,
               verticalAlign: VerticalAlign.CENTER,
-              margins: { top: 60, bottom: 60, left: 80, right: 80 },
+              margins: { top: 45, bottom: 45, left: 65, right: 65 },
               children:
                 cellLines.length > 0
                   ? cellLines.map(
                       (line) =>
                         new Paragraph({
-                          alignment: isCentered ? AlignmentType.CENTER : AlignmentType.LEFT,
-                          spacing: { before: 10, after: 10 },
-                          children: line.map(
-                            (sp, idx) =>
-                              new TextRun({
-                                text: idx > 0 ? ` ${sp.text}` : sp.text,
-                                bold: sp.bold,
-                                italics: sp.italic,
-                                font: wordFontFor(sp.fontFamily),
-                                size: Math.max(15, Math.min(36, Math.round(sp.fontSize * 2))),
-                                color: '111827',
-                              })
-                          ),
+                          alignment: cellAlign,
+                          spacing: {
+                            before: 0,
+                            after: 0,
+                            line: Math.round(Math.max(...line.map((s) => s.fontSize)) * 20 * 1.12),
+                            lineRule: LineRuleType.AT_LEAST,
+                          },
+                          children: buildRuns(line, false, 36),
                         })
                     )
-                  : [new Paragraph({ children: [new TextRun('')] })],
+                  : [new Paragraph({ spacing: { before: 0, after: 0 }, children: [new TextRun('')] })],
             })
           );
+          c = cEnd;
         }
-        tblRows.push(new TableRow({ children: cells }));
+        tblRows.push(
+          new TableRow({
+            height: { value: rowH, rule: HeightRule.ATLEAST },
+            children: cells,
+          })
+        );
       }
 
+      const gapBefore = gapBeforeTwips(gt.top, 200);
+      if (gapBefore > 20) {
+        children.push(new Paragraph({ spacing: { before: 0, after: gapBefore }, children: [] }));
+      }
       children.push(
         new Table({
-          width: { size: 100, type: WidthType.PERCENTAGE },
+          width: { size: contentWidthTwips, type: WidthType.DXA },
+          layout: TableLayoutType.FIXED,
+          columnWidths: colWidthsDxa,
           rows: tblRows,
         })
       );
-      children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
+      prevBottomY = Math.max(prevBottomY, gt.bottom);
     };
 
     let fi = 0;
@@ -593,30 +846,38 @@ export async function pdfPagesToRealDocxBlob(
         flushImagesAbove(Math.min(item.y - 0.005, sideImg.y - 0.005));
 
         const overlappingRows: typeof item.spans[] = [];
+        let maxRowBottom = sideImg.y + sideImg.h;
         while (fi < flow.length && flow[fi].kind === 'row') {
           const rItem = flow[fi] as Extract<FlowItem, { kind: 'row' }>;
           if (overlappingRows.length === 0 || rItem.y <= sideImg.y + sideImg.h + 0.035) {
             overlappingRows.push(rItem.spans);
+            maxRowBottom = Math.max(maxRowBottom, rItem.bottom);
             fi += 1;
           } else {
             break;
           }
         }
         const imgOnLeft = sideImg.x < 0.42;
+        const rawImgFrac = Math.max(0.2, Math.min(0.42, imgOnLeft ? sideImg.w + 0.04 : 0.28));
+        const [imgColDxa, textColDxa] = toDxaWidths(
+          imgOnLeft ? [rawImgFrac, 1 - rawImgFrac] : [1 - rawImgFrac, rawImgFrac],
+          contentWidthTwips
+        );
         const imgCell = new TableCell({
-          width: { size: 30, type: WidthType.PERCENTAGE },
+          width: { size: imgOnLeft ? imgColDxa : textColDxa, type: WidthType.DXA },
           borders: noBorder,
           margins: { top: 0, bottom: 0, left: 0, right: 80 },
           verticalAlign: VerticalAlign.CENTER,
           children: [
             new Paragraph({
               alignment: imgOnLeft ? AlignmentType.LEFT : AlignmentType.RIGHT,
-              children: [buildImageRun(sideImg, Math.round(contentWidthPx * 0.28))],
+              spacing: { before: 0, after: 0 },
+              children: [buildImageRun(sideImg, Math.round((imgOnLeft ? imgColDxa : textColDxa) / 15) - 6)],
             }),
           ],
         });
         const textCell = new TableCell({
-          width: { size: 70, type: WidthType.PERCENTAGE },
+          width: { size: imgOnLeft ? textColDxa : imgColDxa, type: WidthType.DXA },
           borders: noBorder,
           margins: { top: 0, bottom: 0, left: 40, right: 0 },
           verticalAlign: VerticalAlign.CENTER,
@@ -625,159 +886,162 @@ export async function pdfPagesToRealDocxBlob(
             const isHeading = first.fontSize >= medianSize * 1.25;
             return new Paragraph({
               alignment: imgOnLeft ? AlignmentType.CENTER : AlignmentType.LEFT,
-              spacing: { after: 40 },
-              children: rowSpans.map(
-                (sp, idx) =>
-                  new TextRun({
-                    text: idx > 0 ? `  ${sp.text}` : sp.text,
-                    bold: sp.bold || isHeading,
-                    italics: sp.italic,
-                    font: wordFontFor(sp.fontFamily),
-                    size: Math.max(16, Math.min(48, Math.round(sp.fontSize * 2))),
-                    color: '111827',
-                  })
-              ),
+              spacing: {
+                before: 0,
+                after: 20,
+                line: Math.round(first.fontSize * 20 * 1.12),
+                lineRule: LineRuleType.AT_LEAST,
+              },
+              children: buildRuns(rowSpans, isHeading, 48),
             });
           }),
         });
         children.push(
           new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
+            width: { size: contentWidthTwips, type: WidthType.DXA },
+            layout: TableLayoutType.FIXED,
+            columnWidths: imgOnLeft ? [imgColDxa, textColDxa] : [textColDxa, imgColDxa],
             rows: [new TableRow({ children: imgOnLeft ? [imgCell, textCell] : [textCell, imgCell] })],
           })
         );
-        children.push(new Paragraph({ spacing: { after: 90 }, children: [] }));
+        prevBottomY = Math.max(prevBottomY, maxRowBottom);
         continue;
       }
 
       flushImagesAbove(item.y - 0.005);
 
-      // Single unbordered row: if 2+ spaced spans (e.g. "Department Name :- IT" ... "Capex Number :- ARA00140"),
-      // render as a CLEAN BORDERLESS, UNSHADED row table so left & right align accurately!
-      if (item.spans.length >= 2) {
-        const leftSpans = item.spans.filter((s) => s.x < 0.55);
-        const rightSpans = item.spans.filter((s) => s.x >= 0.55);
-        if (leftSpans.length > 0 && rightSpans.length > 0) {
-          children.push(
-            new Table({
-              width: { size: 100, type: WidthType.PERCENTAGE },
-              rows: [
-                new TableRow({
-                  children: [
-                    new TableCell({
-                      width: { size: 60, type: WidthType.PERCENTAGE },
-                      borders: noBorder,
-                      children: [
-                        new Paragraph({
-                          alignment: AlignmentType.LEFT,
-                          spacing: { before: 30, after: 40 },
-                          children: leftSpans.map(
-                            (sp, idx) =>
-                              new TextRun({
-                                text: idx > 0 ? `  ${sp.text}` : sp.text,
-                                bold: sp.bold,
-                                italics: sp.italic,
-                                font: wordFontFor(sp.fontFamily),
-                                size: Math.max(16, Math.min(40, Math.round(sp.fontSize * 2))),
-                                color: '111827',
-                              })
-                          ),
-                        }),
-                      ],
-                    }),
-                    new TableCell({
-                      width: { size: 40, type: WidthType.PERCENTAGE },
-                      borders: noBorder,
-                      children: [
-                        new Paragraph({
-                          alignment: AlignmentType.RIGHT,
-                          spacing: { before: 30, after: 40 },
-                          children: rightSpans.map(
-                            (sp, idx) =>
-                              new TextRun({
-                                text: idx > 0 ? `  ${sp.text}` : sp.text,
-                                bold: sp.bold,
-                                italics: sp.italic,
-                                font: wordFontFor(sp.fontFamily),
-                                size: Math.max(16, Math.min(40, Math.round(sp.fontSize * 2))),
-                                color: '111827',
-                              })
-                          ),
-                        }),
-                      ],
-                    }),
-                  ],
-                }),
-              ],
-            })
-          );
-          children.push(new Paragraph({ spacing: { after: 60 }, children: [] }));
-          fi += 1;
-          continue;
+      // Group unbordered row spans into visual columns wherever horizontal gap >= 0.055 of page width
+      // (keeps "Department Name :- Information Technology" together on left, "Capex Number :- ARA00140" on right!)
+      const colGroups: (typeof item.spans[number])[][] = [];
+      for (const sp of item.spans) {
+        const last = colGroups[colGroups.length - 1];
+        if (!last) {
+          colGroups.push([sp]);
+        } else {
+          const prevRight = Math.max(...last.map((s) => s.x + s.w));
+          if (sp.x - prevRight >= 0.055) colGroups.push([sp]);
+          else last.push(sp);
         }
       }
 
-      // Standard paragraph / heading
+      const rowGap = gapBeforeTwips(item.y, 200);
+      if (colGroups.length >= 2) {
+        const contentLeftFrac = marginLeftTwips / pageWidthTwips;
+        const contentRightFrac = 1 - marginRightTwips / pageWidthTwips;
+        const colWidthsFracs: number[] = [];
+        for (let g = 0; g < colGroups.length; g += 1) {
+          const gx0 = g === 0 ? contentLeftFrac : colGroups[g][0].x;
+          const gx1 = g === colGroups.length - 1 ? contentRightFrac : colGroups[g + 1][0].x;
+          colWidthsFracs.push(Math.max(0.05, gx1 - gx0));
+        }
+        const colWidthsDxa = toDxaWidths(colWidthsFracs, contentWidthTwips);
+        if (rowGap > 20) {
+          children.push(new Paragraph({ spacing: { before: 0, after: rowGap }, children: [] }));
+        }
+        children.push(
+          new Table({
+            width: { size: contentWidthTwips, type: WidthType.DXA },
+            layout: TableLayoutType.FIXED,
+            columnWidths: colWidthsDxa,
+            rows: [
+              new TableRow({
+                children: colGroups.map((grp, gIdx) => {
+                  const gRight = Math.max(...grp.map((s) => s.x + s.w));
+                  const isLastRight = gIdx === colGroups.length - 1 && gRight > contentRightFrac - 0.04;
+                  const fillHex = findFillAt(grp[0].x, item.y, gRight, item.bottom);
+                  return new TableCell({
+                    width: { size: colWidthsDxa[gIdx], type: WidthType.DXA },
+                    borders: noBorder,
+                    shading: fillHex ? { type: ShadingType.CLEAR, color: 'auto', fill: fillHex } : undefined,
+                    margins: { top: 20, bottom: 20, left: 0, right: 0 },
+                    children: [
+                      new Paragraph({
+                        alignment: isLastRight ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                        spacing: {
+                          before: 0,
+                          after: 0,
+                          line: Math.round(Math.max(...grp.map((s) => s.fontSize)) * 20 * 1.15),
+                          lineRule: LineRuleType.AT_LEAST,
+                        },
+                        children: buildRuns(grp, false, 40),
+                      }),
+                    ],
+                  });
+                }),
+              }),
+            ],
+          })
+        );
+        prevBottomY = Math.max(prevBottomY, item.bottom);
+        fi += 1;
+        continue;
+      }
+
+      // Standard single paragraph / heading with exact alignment & preserved vertical spacing
       const first = item.spans[0];
       const maxSize = Math.max(...item.spans.map((s) => s.fontSize));
-      const fullText = item.spans.map((s) => s.text).join('  ');
       const isH1 = maxSize >= medianSize * 1.75;
       const isH2 = !isH1 && maxSize >= medianSize * 1.28;
       const lineRight = Math.max(...item.spans.map((s) => s.x + s.w));
+      const lineCenter = (first.x + lineRight) / 2;
+      const leftMarginFrac = marginLeftTwips / pageWidthTwips;
       const align =
-        first.x > 0.22 && lineRight < 0.82
+        Math.abs(lineCenter - 0.5) < 0.06 && first.x > leftMarginFrac + 0.08
           ? AlignmentType.CENTER
-          : first.x > 0.58
+          : first.x > 0.58 && lineRight > 0.85
           ? AlignmentType.RIGHT
           : AlignmentType.LEFT;
+      const leftIndentTwips =
+        align === AlignmentType.LEFT && first.x > leftMarginFrac + 0.025
+          ? Math.max(0, Math.round((first.x - leftMarginFrac) * pageWidthTwips))
+          : 0;
+      const fillHex = findFillAt(first.x, item.y, lineRight, item.bottom);
 
       children.push(
         new Paragraph({
           heading: isH1 ? HeadingLevel.HEADING_1 : isH2 ? HeadingLevel.HEADING_2 : undefined,
           alignment: align,
-          spacing: { before: isH1 ? 140 : isH2 ? 90 : 0, after: 70 },
-          children:
-            item.spans.length === 1
-              ? [
-                  new TextRun({
-                    text: fullText,
-                    bold: first.bold || isH1 || isH2,
-                    italics: first.italic,
-                    font: wordFontFor(first.fontFamily),
-                    size: Math.max(16, Math.min(64, Math.round(first.fontSize * 2))),
-                    color: '111827',
-                  }),
-                ]
-              : item.spans.map(
-                  (sp, idx) =>
-                    new TextRun({
-                      text: idx > 0 ? `  ${sp.text}` : sp.text,
-                      bold: sp.bold || isH1 || isH2,
-                      italics: sp.italic,
-                      font: wordFontFor(sp.fontFamily),
-                      size: Math.max(16, Math.min(64, Math.round(sp.fontSize * 2))),
-                      color: '111827',
-                    })
-                ),
+          indent: leftIndentTwips > 0 ? { left: leftIndentTwips } : undefined,
+          shading: fillHex ? { type: ShadingType.CLEAR, color: 'auto', fill: fillHex } : undefined,
+          spacing: {
+            before: rowGap,
+            after: 30,
+            line: Math.round(maxSize * 20 * 1.15),
+            lineRule: LineRuleType.AT_LEAST,
+          },
+          children: buildRuns(item.spans, isH1 || isH2, 64),
         })
       );
+      prevBottomY = Math.max(prevBottomY, item.bottom);
       fi += 1;
     }
 
     flushImagesAbove(2);
+
+    sections.push({
+      properties: {
+        page: {
+          size: { width: pageWidthTwips, height: pageHeightTwips },
+          margin: { top: marginTopTwips, right: marginRightTwips, bottom: marginBottomTwips, left: marginLeftTwips },
+          borders: buildPageBorderProps(),
+        },
+      },
+      children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun('')] })],
+    });
   }
 
   const doc = new Document({
     title,
     creator: 'Ultimate PDF Studio',
-    sections: [
-      {
-        properties: {
-          page: { margin: { top: 540, right: 540, bottom: 540, left: 540 } },
-        },
-        children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun('')] })],
-      },
-    ],
+    sections:
+      sections.length > 0
+        ? sections
+        : [
+            {
+              properties: { page: { margin: { top: 540, right: 540, bottom: 540, left: 540 } } },
+              children: [new Paragraph({ children: [new TextRun('')] })],
+            },
+          ],
   });
 
   return Packer.toBlob(doc);
@@ -828,7 +1092,7 @@ export async function pdfPagesToExactLayoutDocxBlob(
     for (let i = 0; i < renderDoc.numPages; i += 1) {
       const pg = await renderDoc.getPage(i + 1);
       const disp = pages[i] ? getDisplayDimensions(pages[i]) : pg.getViewport({ scale: 1 });
-      const vp = pg.getViewport({ scale: 2.0 });
+      const vp = pg.getViewport({ scale: 2.5 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(vp.width);
       canvas.height = Math.round(vp.height);
