@@ -117,7 +117,7 @@ export function SettingsView({
           About Ultimate PDF Studio
         </h3>
         <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-          Built on a <strong>browser-first, zero-cloud-storage</strong> architecture using React, TypeScript, PDF.js, pdf-lib, Tesseract.js, SheetJS, Mammoth, QRCode, JsBarcode, JSZip, and native IndexedDB. Your documents never leave your device.
+          Built on a <strong>browser-first, zero-cloud-storage</strong> architecture using React, TypeScript, PDF.js, pdf-lib, pdf-encrypt-lite, docx, Tesseract.js, SheetJS, Mammoth, QRCode, JsBarcode, JSZip, and native IndexedDB. Your documents, saved signatures, and audit history are <strong>completely isolated to this browser and device</strong> — other users opening the same link can never see your files or activity.
         </p>
       </div>
     </div>

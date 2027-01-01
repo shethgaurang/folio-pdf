@@ -112,6 +112,13 @@ export default function App() {
 
   const [section, setSection] = useState<StudioSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ultimate_pdf_sidebar_collapsed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [darkMode, setDarkMode] = useState(false);
   const [docId, setDocId] = useState<string | null>(null);
   const [docTitle, setDocTitle] = useState('Untitled.pdf');
@@ -141,7 +148,7 @@ export default function App() {
   const [loadingSample, setLoadingSample] = useState(false);
 
   const [toolStyle, setToolStyle] = useState<ActiveToolStyle>({
-    color: '#c94a29',
+    color: '#2563eb',
     fillColor: '',
     strokeWidth: 2.5,
     fontSize: 14,
@@ -794,7 +801,7 @@ export default function App() {
       pageRange: '',
       watermarkEnabled: false,
       watermarkText: '',
-      watermarkColor: '#c94a29',
+      watermarkColor: '#2563eb',
       watermarkOpacity: 0.16,
       watermarkSize: 54,
       headerFooterEnabled: false,
@@ -960,7 +967,18 @@ export default function App() {
         hasActiveDoc={hasDoc}
         localDocCount={localDocs.filter((d) => !d.deletedAt).length}
         mobileOpen={mobileMenuOpen}
-        compact={(section === 'editor' || section === 'ocr') && hasDoc}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() =>
+          setSidebarCollapsed((prev) => {
+            const next = !prev;
+            try {
+              localStorage.setItem('ultimate_pdf_sidebar_collapsed_v1', next ? '1' : '0');
+            } catch {
+              // Ignore
+            }
+            return next;
+          })
+        }
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 

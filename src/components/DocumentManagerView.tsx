@@ -202,6 +202,9 @@ export function DocumentManagerView({
       ) : (
         <div className="panel-card">
           <span className="prop-label">Local Audit / Processing History</span>
+          <div className="info-note" style={{ fontSize: 12 }}>
+            <strong>Private to your device &amp; browser:</strong> History is saved only inside this browser’s local IndexedDB. If multiple users open the same link, each user sees only their own files and history.
+          </div>
           {auditLog.length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>No operations recorded yet.</div>
           ) : (

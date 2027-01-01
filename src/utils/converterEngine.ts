@@ -233,3 +233,208 @@ export function pagesTextToWordDocBlob(title: string, pages: { pageNum: number; 
   const html = pagesTextToHtml(title, pages);
   return new Blob(['\ufeff', html], { type: 'application/msword;charset=utf-8' });
 }
+
+/**
+ * Generate a REAL native Microsoft Word (.docx) file from PDF pages with preserved
+ * headings, bold/italic/font family/size, spacing, detected tables, and page breaks!
+ */
+export async function pdfPagesToRealDocxBlob(
+  title: string,
+  pages: PageModel[],
+  sources: Map<string, Uint8Array>,
+  ocrResults: Record<string, OcrPageResult>
+): Promise<Blob> {
+  const {
+    AlignmentType,
+    BorderStyle,
+    Document,
+    HeadingLevel,
+    Packer,
+    PageBreak,
+    Paragraph,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    WidthType,
+  } = await import('docx');
+  const { extractEditableTextBlocks } = await import('./pdfEngine');
+
+  const children: (InstanceType<typeof Paragraph> | InstanceType<typeof Table>)[] = [];
+
+  for (let pIdx = 0; pIdx < pages.length; pIdx += 1) {
+    const page = pages[pIdx];
+    if (pIdx > 0) {
+      children.push(new Paragraph({ children: [new PageBreak()] }));
+    }
+
+    const blocks = await extractEditableTextBlocks(page, sources).catch(() => []);
+    const ocrText = ocrResults[page.id]?.text?.trim();
+
+    // If scanned PDF with OCR text (no embedded vector text), convert OCR lines cleanly
+    if (blocks.length === 0) {
+      const fallback = ocrText || '';
+      const lines = fallback.split('\n');
+      for (const line of lines) {
+        const trimmed = line.trim();
+        children.push(
+          new Paragraph({
+            spacing: { after: trimmed ? 80 : 120 },
+            children: [
+              new TextRun({
+                text: trimmed,
+                font: 'Calibri',
+                size: 22,
+              }),
+            ],
+          })
+        );
+      }
+      continue;
+    }
+
+    // Compute median body font size on this page for smart heading detection
+    const sizes = blocks.map((b) => b.fontSize).sort((a, b) => a - b);
+    const medianSize = sizes[Math.floor(sizes.length / 2)] || 11;
+
+    // Sort top-to-bottom, left-to-right
+    const sorted = [...blocks].sort((a, b) => {
+      if (Math.abs(a.y - b.y) > 0.012) return a.y - b.y;
+      return a.x - b.x;
+    });
+
+    // Cluster blocks that share roughly the same vertical band into rows (detects tables & multi-col headers!)
+    const rows: typeof sorted[] = [];
+    for (const blk of sorted) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(lastRow[0].y - blk.y) <= Math.max(0.011, (blk.fontSize / 792) * 0.65)) {
+        lastRow.push(blk);
+      } else {
+        rows.push([blk]);
+      }
+    }
+
+    // Render rows — consecutive multi-cell rows become real Word Tables!
+    let r = 0;
+    while (r < rows.length) {
+      const row = rows[r].sort((a, b) => a.x - b.x);
+      if (row.length >= 2) {
+        // Collect consecutive multi-cell rows with matching-ish column count into a real Word Table
+        const tableRows: typeof row[] = [];
+        let maxCols = row.length;
+        while (r < rows.length && rows[r].length >= 2) {
+          const cur = rows[r].sort((a, b) => a.x - b.x);
+          tableRows.push(cur);
+          if (cur.length > maxCols) maxCols = cur.length;
+          r += 1;
+        }
+
+        const borderColor = 'D1D5DB';
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: tableRows.map(
+              (tr, trIdx) =>
+                new TableRow({
+                  children: Array.from({ length: maxCols }, (_, cIdx) => {
+                    const cellBlk = tr[cIdx];
+                    const wordFont =
+                      cellBlk?.fontFamily === 'TimesRoman'
+                        ? 'Times New Roman'
+                        : cellBlk?.fontFamily === 'Courier'
+                        ? 'Courier New'
+                        : 'Calibri';
+                    return new TableCell({
+                      width: { size: Math.floor(100 / maxCols), type: WidthType.PERCENTAGE },
+                      shading: trIdx === 0 && tableRows.length > 2 ? { fill: 'F3F4F6' } : undefined,
+                      borders: {
+                        top: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
+                        bottom: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
+                        left: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
+                        right: { style: BorderStyle.SINGLE, size: 4, color: borderColor },
+                      },
+                      children: [
+                        new Paragraph({
+                          spacing: { before: 40, after: 40 },
+                          children: [
+                            new TextRun({
+                              text: cellBlk?.text || '',
+                              bold: cellBlk?.bold || (trIdx === 0 && tableRows.length > 2),
+                              italics: cellBlk?.italic,
+                              font: wordFont,
+                              size: Math.max(16, Math.min(44, Math.round((cellBlk?.fontSize || medianSize) * 2))),
+                            }),
+                          ],
+                        }),
+                      ],
+                    });
+                  }),
+                })
+            ),
+          })
+        );
+        children.push(new Paragraph({ spacing: { after: 100 }, children: [] }));
+        continue;
+      }
+
+      const blk = row[0];
+      const nextRow = rows[r + 1];
+      const gapAfterPt = nextRow ? Math.max(0, (nextRow[0].y - (blk.y + blk.h)) * 792) : 10;
+      const isH1 = blk.fontSize >= medianSize * 1.75;
+      const isH2 = !isH1 && blk.fontSize >= medianSize * 1.3;
+      const isBullet = /^[•*\-–]\s+/.test(blk.text);
+      const wordFont =
+        blk.fontFamily === 'TimesRoman'
+          ? 'Times New Roman'
+          : blk.fontFamily === 'Courier'
+          ? 'Courier New'
+          : 'Calibri';
+      const align =
+        blk.x > 0.3 && blk.x + blk.w < 0.72
+          ? AlignmentType.CENTER
+          : blk.x > 0.58
+          ? AlignmentType.RIGHT
+          : AlignmentType.LEFT;
+
+      children.push(
+        new Paragraph({
+          heading: isH1 ? HeadingLevel.HEADING_1 : isH2 ? HeadingLevel.HEADING_2 : undefined,
+          bullet: isBullet ? { level: 0 } : undefined,
+          alignment: align,
+          spacing: {
+            before: isH1 ? 180 : isH2 ? 140 : 0,
+            after: Math.min(260, Math.max(40, Math.round(gapAfterPt * 14))),
+          },
+          children: [
+            new TextRun({
+              text: isBullet ? blk.text.replace(/^[•*\-–]\s+/, '') : blk.text,
+              bold: blk.bold || isH1 || isH2,
+              italics: blk.italic,
+              font: wordFont,
+              size: Math.max(16, Math.min(72, Math.round(blk.fontSize * 2))),
+              color: blk.color && blk.color.startsWith('#') ? blk.color.slice(1) : '111827',
+            }),
+          ],
+        })
+      );
+      r += 1;
+    }
+  }
+
+  const doc = new Document({
+    title,
+    creator: 'Ultimate PDF Studio',
+    sections: [
+      {
+        properties: {
+          page: {
+            margin: { top: 720, right: 720, bottom: 720, left: 720 },
+          },
+        },
+        children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun('')] })],
+      },
+    ],
+  });
+
+  return Packer.toBlob(doc);
+}

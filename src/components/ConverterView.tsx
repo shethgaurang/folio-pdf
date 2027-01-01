@@ -23,7 +23,6 @@ import {
   htmlToPdfBytes,
   pagesTextToCsv,
   pagesTextToHtml,
-  pagesTextToWordDocBlob,
   pagesTextToXlsxBlob,
   spreadsheetToPdfBytes,
   textToPdfBytes,
@@ -163,7 +162,11 @@ export function ConverterView({
       } else if (target === 'xlsx') {
         downloadBlob(pagesTextToXlsxBlob(extracted), `${stem}.xlsx`);
       } else if (target === 'doc') {
-        downloadBlob(pagesTextToWordDocBlob(stem, extracted), `${stem}.doc`);
+        const { pdfPagesToRealDocxBlob } = await import('../utils/converterEngine');
+        const blob = await pdfPagesToRealDocxBlob(stem, pages, sources, ocrResults);
+        downloadBlob(blob, `${stem}.docx`);
+        onSuccess(`Converted "${docTitle}" to native Microsoft Word (.docx) locally.`);
+        return;
       }
       onSuccess(`Converted "${docTitle}" to .${target} locally.`);
     });
@@ -275,7 +278,7 @@ export function ConverterView({
                 { id: 'html', label: 'PDF → HTML (.html)' },
                 { id: 'csv', label: 'PDF → CSV (.csv)' },
                 { id: 'xlsx', label: 'PDF → Excel (.xlsx)' },
-                { id: 'doc', label: 'PDF → Word (.doc)*' },
+                { id: 'doc', label: 'PDF → Word (.docx)' },
               ].map((fmt) => (
                 <button
                   key={fmt.id}

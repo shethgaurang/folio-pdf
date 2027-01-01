@@ -1,6 +1,7 @@
 import {
   ArrowLeftRight,
-  FileCheck2,
+  ChevronLeft,
+  ChevronRight,
   FilePenLine,
   FileText,
   FolderOpen,
@@ -11,8 +12,8 @@ import {
   PenTool,
   ScanText,
   Settings,
-  ShieldCheck,
   Shield,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -57,7 +58,8 @@ interface StudioSidebarProps {
   hasActiveDoc: boolean;
   localDocCount: number;
   mobileOpen: boolean;
-  compact?: boolean;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   onCloseMobile: () => void;
 }
 
@@ -67,7 +69,8 @@ export function StudioSidebar({
   hasActiveDoc,
   localDocCount,
   mobileOpen,
-  compact = false,
+  collapsed,
+  onToggleCollapse,
   onCloseMobile,
 }: StudioSidebarProps) {
   const groups = ['Workspace', 'Tools', 'Security & AI', 'System'];
@@ -76,17 +79,26 @@ export function StudioSidebar({
     <>
       {mobileOpen && <div className="sidebar-backdrop" onClick={onCloseMobile} />}
       <aside
-        className={`studio-sidebar ${compact ? 'compact' : ''} ${mobileOpen ? 'open' : ''}`}
+        className={`studio-sidebar ${collapsed ? 'compact' : ''} ${mobileOpen ? 'open' : ''}`}
         aria-label="Main navigation"
       >
         <div className="sidebar-brand" title="Ultimate PDF Studio — Local-Only">
-          <div className="brand-mark" aria-hidden="true">
+          <div className="brand-mark" style={{ boxShadow: '0 2px 6px rgba(37, 99, 235, 0.25)' }} aria-hidden="true">
             <FileText size={16} />
           </div>
           <div className="sidebar-brand-text" style={{ minWidth: 0, flex: 1 }}>
-            <div className="sidebar-brand-title">Ultimate PDF Studio</div>
-            <div className="sidebar-brand-sub">Browser-First Edition</div>
+            <div className="sidebar-brand-title">Ultimate PDF</div>
+            <div className="sidebar-brand-sub">Studio · Local Only</div>
           </div>
+          <button
+            id="btn-toggle-sidebar"
+            className="icon-btn icon-btn-sm desktop-only"
+            onClick={onToggleCollapse}
+            title={collapsed ? 'Expand sidebar (show tool names)' : 'Collapse sidebar (icon rail)'}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {collapsed ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+          </button>
           <button
             className="icon-btn icon-btn-sm mobile-only"
             onClick={onCloseMobile}
@@ -133,16 +145,19 @@ export function StudioSidebar({
           <div className="sidebar-privacy-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 11.5, color: 'var(--success)' }}>
               <ShieldCheck size={14} />
-              Local-Only Storage
+              Private to This Browser
             </div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.4 }}>
-              Zero cloud uploads. Files stay strictly in your device’s browser memory &amp; IndexedDB.
+            <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.4 }}>
+              Other users on this link cannot see your files or history. Zero cloud storage.
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10.5, color: 'var(--text-muted)', padding: '2px 4px' }}>
-            <FileCheck2 size={12} />
-            <span>v2.0 · Offline-Ready Engine</span>
-          </div>
+          <button
+            className="btn btn-sm"
+            style={{ width: '100%', justifyContent: 'center', fontSize: 11.5 }}
+            onClick={onToggleCollapse}
+          >
+            <ChevronLeft size={13} /> Collapse Menu
+          </button>
         </div>
       </aside>
     </>
