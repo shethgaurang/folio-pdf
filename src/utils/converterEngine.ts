@@ -303,47 +303,70 @@ export async function pdfPagesToRealDocxBlob(
   };
 
   /**
-   * Detect whether fillText/strokeText suppression actually removed the glyphs inside a span.
-   * Prevents double/ghost text on rare PDFs using Type3 bitmap fonts or vector-outlined glyph paths.
+   * Compare exact matching pixels between fullCanvas (1×, with text) and bgCanvas (bgScale, text suppressed).
+   * 1) Returns `removed: true` only when fillText/strokeText suppression actually stripped the glyphs
+   *    (prevents double/ghost text on Type3, outlined vector paths, or invisible OCR layers over scans).
+   * 2) Returns the exact `inkColor` (pixel with max RGB diff) — works on white, tinted, dark, or gradient backgrounds!
    */
-  const wasTextRemovedFromBg = (
+  const inspectTextSpanDiff = (
     fullCtx: CanvasRenderingContext2D,
     bgCtx: CanvasRenderingContext2D,
     fullW: number,
     fullH: number,
-    bgScale: number,
+    bgW: number,
+    bgH: number,
     nx: number,
     ny: number,
     nw: number,
     nh: number
-  ): boolean => {
+  ): { removed: boolean; inkColor: string | null } => {
     try {
-      const x0 = Math.max(0, Math.floor(nx * fullW));
-      const y0 = Math.max(0, Math.floor(ny * fullH));
-      const rw = Math.max(2, Math.min(fullW - x0, Math.ceil(nw * fullW)));
-      const rh = Math.max(2, Math.min(fullH - y0, Math.ceil(nh * fullH)));
-      const fullData = fullCtx.getImageData(x0, y0, rw, rh).data;
-      const bgData = bgCtx.getImageData(
-        Math.min(Math.round(fullW * bgScale) - rw, Math.round(x0 * bgScale)),
-        Math.min(Math.round(fullH * bgScale) - rh, Math.round(y0 * bgScale)),
-        rw,
-        rh
-      ).data;
-      const step = Math.max(1, Math.floor((rw * rh) / 180));
+      const fx0 = Math.max(0, Math.floor(nx * fullW));
+      const fy0 = Math.max(0, Math.floor(ny * fullH));
+      const frw = Math.max(2, Math.min(fullW - fx0, Math.ceil(nw * fullW)));
+      const frh = Math.max(2, Math.min(fullH - fy0, Math.ceil(nh * fullH)));
+      const fullData = fullCtx.getImageData(fx0, fy0, frw, frh).data;
+
+      const bx0 = Math.max(0, Math.floor(nx * bgW));
+      const by0 = Math.max(0, Math.floor(ny * bgH));
+      const brw = Math.max(2, Math.min(bgW - bx0, Math.ceil(nw * bgW)));
+      const brh = Math.max(2, Math.min(bgH - by0, Math.ceil(nh * bgH)));
+      const bgData = bgCtx.getImageData(bx0, by0, brw, brh).data;
+
+      const stepX = Math.max(1, Math.floor(frw / 24));
+      const stepY = Math.max(1, Math.floor(frh / 10));
       let changed = 0;
-      let total = 0;
-      for (let idx = 0; idx < rw * rh; idx += step) {
-        const p = idx * 4;
-        const diff =
-          Math.abs(fullData[p] - bgData[p]) +
-          Math.abs(fullData[p + 1] - bgData[p + 1]) +
-          Math.abs(fullData[p + 2] - bgData[p + 2]);
-        if (diff > 35) changed += 1;
-        total += 1;
+      let maxDiff = 0;
+      let bestR = 17;
+      let bestG = 24;
+      let bestB = 39;
+
+      for (let py = 0; py < frh; py += stepY) {
+        const bpy = Math.min(brh - 1, Math.floor((py / Math.max(1, frh)) * brh));
+        for (let px = 0; px < frw; px += stepX) {
+          const bpx = Math.min(brw - 1, Math.floor((px / Math.max(1, frw)) * brw));
+          const fp = (py * frw + px) * 4;
+          const bp = (bpy * brw + bpx) * 4;
+          const diff =
+            Math.abs(fullData[fp] - bgData[bp]) +
+            Math.abs(fullData[fp + 1] - bgData[bp + 1]) +
+            Math.abs(fullData[fp + 2] - bgData[bp + 2]);
+          if (diff > 32) changed += 1;
+          if (diff > maxDiff) {
+            maxDiff = diff;
+            bestR = fullData[fp];
+            bestG = fullData[fp + 1];
+            bestB = fullData[fp + 2];
+          }
+        }
       }
-      return total > 0 && changed >= 2;
+      const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+      return {
+        removed: changed >= 2,
+        inkColor: maxDiff > 40 ? `#${toHex(bestR)}${toHex(bestG)}${toHex(bestB)}` : null,
+      };
     } catch {
-      return true;
+      return { removed: true, inkColor: null };
     }
   };
 
@@ -374,16 +397,18 @@ export async function pdfPagesToRealDocxBlob(
       const pagePxW = Math.round((dispW * 96) / 72);
       const pagePxH = Math.round((dispH * 96) / 72);
 
-      // 1. Render 1× FULL canvas first so all pdfPage.commonObjs font flags (.bold/.black/.italic)
-      //    are loaded in memory AND exact ink colors can be sampled reliably.
+      // 1. Render 1× FULL canvas first (capped to 4MP for huge posters/CAD sheets) so all
+      //    pdfPage.commonObjs font flags (.bold/.black/.italic) are loaded in memory.
+      const fullScale = Math.min(1.0, Math.sqrt(4_000_000 / Math.max(1, dispW * dispH)));
+      const vpFull = pg.getViewport({ scale: fullScale });
       const fullCanvas = document.createElement('canvas');
-      fullCanvas.width = Math.max(1, Math.round(dispW));
-      fullCanvas.height = Math.max(1, Math.round(dispH));
+      fullCanvas.width = Math.max(1, Math.round(vpFull.width));
+      fullCanvas.height = Math.max(1, Math.round(vpFull.height));
       const fullCtx = fullCanvas.getContext('2d');
       if (fullCtx) {
         fullCtx.fillStyle = '#ffffff';
         fullCtx.fillRect(0, 0, fullCanvas.width, fullCanvas.height);
-        await pg.render({ canvas: fullCanvas, canvasContext: fullCtx, viewport: vp1 }).promise;
+        await pg.render({ canvas: fullCanvas, canvasContext: fullCtx, viewport: vpFull }).promise;
       }
 
       // 2. Extract positioned horizontal text spans at exact PDF coordinates
@@ -404,7 +429,7 @@ export async function pdfPagesToRealDocxBlob(
       for (const item of content.items) {
         if (!('str' in item) || !item.str || !item.str.trim()) continue;
         const tx = pdfjs.Util.transform(vp1.transform, item.transform as number[]);
-        // Skip rotated/vertical text (it stays crisp in the background graphics layer)
+        // Skip rotated/vertical text (stays razor-sharp inside the background graphics layer)
         if (Math.abs(tx[1]) > Math.abs(tx[0]) * 0.35) continue;
         const fontSize = Math.max(4.5, Math.hypot(tx[2], tx[3]) || item.height || 10);
         const w = Math.max(1.5, item.width || fontSize * 0.5 * item.str.length);
@@ -468,8 +493,8 @@ export async function pdfPagesToRealDocxBlob(
           a.italic === last.italic &&
           a.family === last.family;
         const twoNumbers =
-          /^[\d,.\-()₹$]+$/.test(last.str.trim()) &&
-          /^[\d,.\-()₹$]+$/.test(a.str.trim()) &&
+          /^[\d,.\-()₹$€£¥%]+$/.test(last.str.trim()) &&
+          /^[\d,.\-()₹$€£¥%]+$/.test(a.str.trim()) &&
           gap >= a.fontSize * 0.25;
         const touchesColonSep =
           (a.str.trim() === ':' || a.str.trim() === ':-' || last.str.trim() === ':' || last.str.trim() === ':-') &&
@@ -508,7 +533,13 @@ export async function pdfPagesToRealDocxBlob(
         const maxY = Math.max(...grp.map((g) => g.y + g.h));
         let color = '#111827';
         if (fullCtx) {
-          const sampled = sampleCanvasTextColors(fullCanvas, minX / dispW, minY / dispH, (maxX - minX) / dispW, (maxY - minY) / dispH);
+          const sampled = sampleCanvasTextColors(
+            fullCanvas,
+            minX / dispW,
+            minY / dispH,
+            (maxX - minX) / dispW,
+            (maxY - minY) / dispH
+          );
           if (sampled.fgColor && /^#[0-9a-f]{6}$/i.test(sampled.fgColor)) {
             color = sampled.fgColor.toLowerCase();
           }
@@ -528,9 +559,9 @@ export async function pdfPagesToRealDocxBlob(
         };
       });
 
-      // 3. Render 2× crisp background graphics layer (logos, boxes, rounded rects, tables, shading,
-      //    stamps, signatures, curves, colors). Suppress horizontal text when editable spans exist!
-      const bgScale = 2.0;
+      // 3. Render crisp background graphics layer (2× for standard pages, safely capped to 12MP for giant CAD/posters).
+      //    Suppress horizontal text when editable spans exist; keep rotated/vertical stamps intact!
+      const bgScale = Math.min(2.0, Math.sqrt(12_000_000 / Math.max(1, dispW * dispH)));
       const vpBg = pg.getViewport({ scale: bgScale });
       const bgCanvas = document.createElement('canvas');
       bgCanvas.width = Math.max(1, Math.round(vpBg.width));
@@ -542,10 +573,11 @@ export async function pdfPagesToRealDocxBlob(
         if (rawSpans.length > 0) {
           const origFillText = bgCtx.fillText.bind(bgCtx);
           const origStrokeText = bgCtx.strokeText.bind(bgCtx);
+          // Check only m.b (true rotation); ignore m.c so faux-italic horizontal text is cleanly suppressed
           const isRotatedCtx = () => {
             try {
               const m = bgCtx.getTransform();
-              return Math.abs(m.b) > Math.abs(m.a) * 0.35 || Math.abs(m.c) > Math.abs(m.d) * 0.35;
+              return Math.abs(m.b) > Math.abs(m.a) * 0.35;
             } catch {
               return false;
             }
@@ -575,23 +607,34 @@ export async function pdfPagesToRealDocxBlob(
 
       const bgPngBytes = dataUrlToBytes(bgCanvas.toDataURL('image/png'));
 
-      // Skip any rare span whose glyphs were NOT suppressed (e.g. Type3 or outlined vector paths)
-      const editableSpans =
-        fullCtx && bgCtx && rawSpans.length > 0
-          ? rawSpans.filter((sp) =>
-              wasTextRemovedFromBg(
-                fullCtx,
-                bgCtx,
-                fullCanvas.width,
-                fullCanvas.height,
-                bgScale,
-                sp.x / dispW,
-                sp.y / dispH,
-                sp.w / dispW,
-                sp.h / dispH
-              )
-            )
-          : rawSpans;
+      // Skip any rare span whose glyphs were NOT suppressed (Type3, outlined vector paths, or invisible OCR text)
+      // AND refine inkColor directly from the exact pixel diff (handles white-on-dark & colored banners accurately!)
+      const editableSpans: PositionedSpan[] = [];
+      for (const sp of rawSpans) {
+        if (fullCtx && bgCtx) {
+          const diff = inspectTextSpanDiff(
+            fullCtx,
+            bgCtx,
+            fullCanvas.width,
+            fullCanvas.height,
+            bgCanvas.width,
+            bgCanvas.height,
+            sp.x / dispW,
+            sp.y / dispH,
+            sp.w / dispW,
+            sp.h / dispH
+          );
+          if (!diff.removed) continue;
+          if (diff.inkColor) sp.color = diff.inkColor;
+        }
+        editableSpans.push(sp);
+      }
+
+      // Immediately release backing canvas memory so 50–100+ page PDFs never crash the browser tab
+      fullCanvas.width = 0;
+      fullCanvas.height = 0;
+      bgCanvas.width = 0;
+      bgCanvas.height = 0;
 
       // Keep top-to-bottom, left-to-right reading order and compute non-overlapping frame widths
       editableSpans.sort((a, b) =>
@@ -622,13 +665,14 @@ export async function pdfPagesToRealDocxBlob(
 
       for (let s = 0; s < editableSpans.length; s += 1) {
         const sp = editableSpans[s];
+        const lineTwips = Math.max(100, Math.round(sp.fontSize * 20 * 1.02));
         const xTwips = Math.max(0, Math.min(pageWidthTwips - 120, Math.round(sp.x * 20)));
         const yTwips = Math.max(
           0,
-          Math.min(pageHeightTwips - 120, Math.round((sp.baselineY - sp.fontSize * 0.88) * 20))
+          Math.min(pageHeightTwips - Math.max(140, lineTwips + 20), Math.round((sp.baselineY - sp.fontSize * 0.88) * 20))
         );
 
-        // Compute generous yet non-overlapping frame width so lines never wrap OR collide
+        // Compute generous yet strictly non-overlapping frame width so lines never wrap OR collide
         let nextOnLine: PositionedSpan | null = null;
         for (let k = s + 1; k < editableSpans.length; k += 1) {
           const cand = editableSpans[k];
@@ -640,15 +684,20 @@ export async function pdfPagesToRealDocxBlob(
         }
         const naturalTwips = Math.round(sp.w * 20);
         const widthTwips = nextOnLine
-          ? Math.max(naturalTwips + 40, Math.min(Math.round((nextOnLine.x - sp.x) * 20) - 16, Math.round(naturalTwips * 1.25) + 180))
+          ? Math.max(
+              80,
+              Math.min(
+                Math.round((nextOnLine.x - sp.x) * 20) - 16,
+                Math.round(naturalTwips * 1.25) + 180
+              )
+            )
           : Math.min(pageWidthTwips - xTwips - 40, Math.round(naturalTwips * 1.22) + 280);
-        const lineTwips = Math.max(100, Math.round(sp.fontSize * 20 * 1.02));
 
         children.push(
           new Paragraph({
             frame: {
               position: { x: xTwips, y: yTwips },
-              width: Math.max(100, widthTwips),
+              width: Math.max(80, widthTwips),
               height: lineTwips,
               anchor: { horizontal: FrameAnchorType.PAGE, vertical: FrameAnchorType.PAGE },
               wrap: FrameWrap.NONE,
@@ -668,7 +717,7 @@ export async function pdfPagesToRealDocxBlob(
                 bold: sp.bold,
                 italics: sp.italic,
                 font: wordFontFor(sp.family),
-                size: Math.max(10, Math.min(120, Math.round(sp.fontSize * 2))),
+                size: Math.max(10, Math.min(200, Math.round(sp.fontSize * 2))),
                 color: hex6NoHash(sp.color),
               }),
             ],
